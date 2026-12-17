@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-task-orchestrator"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+mcp = ["fastmcp>=2.14,<4"]
+
+[project.scripts]
+orchestrator = "orchestrator:main"
+orchestrator-mcp = "orchestrator_mcp:main"
+
+[tool.setuptools]
+py-modules = ["orchestrator", "orchestrator_mcp"]

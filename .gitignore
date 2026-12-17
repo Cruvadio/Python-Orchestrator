@@ -1,0 +1,8 @@
+.orchestrator/
+orchestrator.json
+.env
+.venv/
+.uv-cache/
+__pycache__/
+*.egg-info/
+build/
