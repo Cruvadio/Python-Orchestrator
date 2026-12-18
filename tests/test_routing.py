@@ -83,6 +83,15 @@ class RoutingTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.route(risk='medium'))['delegate'])
             self.assertEqual(list(self.jobs.iterdir()), [])
 
+    async def test_flash_only_never_escalates(self):
+        async with self.client:
+            result = await self.route(flash_only=True)
+            self.assertEqual(result['model'], FLASH)
+            self.assertIsNone(result['retry_model'])
+            for overrides in (dict(risk='medium'), dict(pro_review=True)):
+                denied = await self.route(flash_only=True, **overrides)
+                self.assertFalse(denied['delegate'])
+
     async def test_submit_rechecks_and_pins_route(self):
         async with self.client:
             decision = await self.route()

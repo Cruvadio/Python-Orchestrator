@@ -103,14 +103,22 @@ def budget_available(ledger, config, alias):
     return max(Decimal(0), available)
 
 
-def update_budget(path, alias, run_id, *, spent=None):
+def update_budget(path, alias, run_id, *, spent=None, limit=None,
+                  prior=Decimal(0)):
     ledger_path = path.with_suffix('.budget.json')
     with locked_config(path):
         ledger = read_object(ledger_path) if ledger_path.exists() else {}
         if spent is None:
             config = read_object(path)
             amount = budget_available(ledger, config, alias)
-            if not amount:
+            if limit is not None:
+                common = automation(config)
+                entry = configured_repositories(config)[alias]
+                rules = automation(config, entry)
+                cap = min(common['task_usd'], rules['task_usd'])
+                cap = Decimal(str(cap)) * Decimal(str(common['rub_per_usd']))
+                amount = min(amount, limit, cap - prior)
+            if amount <= 0:
                 raise ValueError('Бюджет автоматизации исчерпан.')
             ledger[run_id] = {
                 'month': date.today().isoformat()[:7], 'repo': alias,
@@ -845,7 +853,7 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
         'id': run_id, 'repo': repo_name, 'base_commit': base, 'model': model,
         'repository_path': str(repo.resolve()), 'check_names': names,
         'check_digest': check_digest(repo_config, names),
-        'goal': goal,
+        'goal': goal, 'acceptance': acceptance,
         'worktree': None, 'patch': None, 'diff_stat': '',
         'worker_files': repo_config.get('worker_files'),
         'isolation': 'docker' if isolation else None,

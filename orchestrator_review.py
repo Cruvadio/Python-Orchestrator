@@ -76,7 +76,7 @@ def inspect_patch(repo, base, allowed, patch, env):
     return files
 
 
-def review(config, folder, report, *, apply=False):
+def review(config, folder, report, *, apply=False, graph_base=False):
     if (report['status'] != 'ready_for_review'
             or not report.get('attempts')):
         raise ValueError('Task is not ready for review')
@@ -101,7 +101,7 @@ def review(config, folder, report, *, apply=False):
         raise ValueError('Configured checks changed')
     base = report['base_commit']
     env = dict(run_environment(), GIT_LITERAL_PATHSPECS='1')
-    if resolve_base(repo, 'HEAD', env) != base:
+    if not graph_base and resolve_base(repo, 'HEAD', env) != base:
         raise ValueError('HEAD changed since submission')
     data = archive(folder, report)
     text = data.decode('utf-8')
@@ -115,6 +115,11 @@ def review(config, folder, report, *, apply=False):
         patch.write_bytes(data)
         private = dict(env, GIT_INDEX_FILE=str(Path(temp) / 'index'))
         files = inspect_patch(repo, base, allowed, patch, private)
+        if graph_base:
+            if apply:
+                raise ValueError('Graph review cannot apply patches')
+            return {'files': files, 'patch_sha256': report['patch_sha256'],
+                    'base_commit': base, 'repo': report['repo']}
         if git(repo, 'diff', '--cached', '--name-only', base, '--',
                *files, env=env):
             raise ValueError('Staged changes in target files')

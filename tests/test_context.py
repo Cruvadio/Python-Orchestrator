@@ -92,6 +92,60 @@ class ContextTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await prepare())['delegate'])
         self.assertEqual(list(self.jobs.iterdir()), [])
 
+    async def test_batch_draft_preserves_scope(self):
+        async with self.client:
+            scope = dict(repo='demo', files=['test_parser.py'],
+                         checks=['unit'])
+            decision = await self.client.call_tool('route_task', dict(
+                **scope, task_type='unit_test', complexity='small', risk='low',
+                requires_investigation=False, has_tests=True, batch_size=2,
+            ))
+            result = await self.client.call_tool('prepare_batch', dict(
+                **scope, routing=decision.data['routing'], base_ref=self.base,
+                items=[dict(id='one', goal='Rows'),
+                       dict(id='two', goal='Columns')],
+            ))
+            draft = result.data['submission']
+            self.assertEqual(draft['routing']['batch_size'], 2)
+            self.assertEqual(draft['files'], scope['files'])
+            self.assertEqual(draft['base_ref'], self.base)
+            self.assertIn('[one] Rows', draft['goal'])
+            self.assertIn('[two] Columns', draft['goal'])
+            self.assertIn('exact types', draft['acceptance'][-1])
+        self.assertEqual(list(self.jobs.iterdir()), [])
+
+    async def test_decompose_routes_without_submission(self):
+        async with self.client:
+            args = dict(
+                repo='demo', risk='low', requires_investigation=False,
+                files=['parser.py', 'test_parser.py'], checks=['unit'],
+                goal='Добавь тесты: пустая строка; два листа; затем ревью',
+            )
+            result = await self.client.call_tool('decompose_task', args)
+            plan = result.data
+            self.assertEqual(plan['base_ref'], self.base)
+            self.assertEqual(plan['requirements'], 3)
+            ready, blocked = plan['groups']
+            self.assertEqual(ready['state'], 'ready')
+            self.assertEqual(ready['files'], ['test_parser.py'])
+            self.assertEqual(blocked['depends_on'], [ready['id']])
+            self.assertNotIn('submission', blocked)
+            draft = ready['submission']
+            self.assertEqual(draft['routing']['batch_size'], 2)
+            self.assertNotIn('ревью', draft['goal'])
+            self.assertTrue(draft['routing']['flash_only'])
+            for change in (dict(risk='high'),
+                           dict(requires_investigation=True),
+                           dict(checks=['unknown'])):
+                result = await self.client.call_tool(
+                    'decompose_task', dict(args, **change),
+                )
+                self.assertEqual(result.data['counts']['ready'], 0)
+            (self.repo / 'test_parser.py').write_text('local edit')
+            result = await self.client.call_tool('decompose_task', args)
+            self.assertEqual(result.data['counts']['ready'], 0)
+        self.assertEqual(list(self.jobs.iterdir()), [])
+
     def test_scoped_diff_pages(self):
         header = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n'
         change = '@@ -8 +8 @@\n-old\n+' + 'я' * 9000 + '\n'

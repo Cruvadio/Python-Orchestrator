@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import codecs
 from hashlib import sha256
 from getpass import GetPassWarning, getpass
@@ -14,8 +15,9 @@ from uuid import UUID, uuid4
 import warnings
 
 from fastmcp import FastMCP
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator import (
     PROXYAPI_KEY,
@@ -23,6 +25,7 @@ from orchestrator import (
     RunControl,
     automation,
     budget_available,
+    check_digest,
     check_field,
     config_path,
     configured_models,
@@ -40,7 +43,10 @@ from orchestrator import (
     strings,
     tail,
 )
-from orchestrator_context import discover, relevant, summary
+from orchestrator_context import discover, page, relevant, summary
+from orchestrator_batch import batch, estimate, pro_review, template
+from orchestrator_plan import decompose
+from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_review import cleanup, review, target
 
@@ -48,6 +54,10 @@ from orchestrator_review import cleanup, review, target
 LOG_LIMIT = 2_000
 DIFF_PAGE_SIZE = 8_000
 RUN_ID_PATTERN = re.compile(r'orchestrator-[0-9a-f]{12}')
+
+
+def start_worker(command, **options):
+    return subprocess.Popen(command, **options)
 
 
 def write_json(path, value):
@@ -87,7 +97,9 @@ def run_job(folder, config):
                 settings, task['repo'], assessment,
                 repository['worker_files'], task['checks'],
             )
-            if current != task['route']:
+            if (not current['delegate']
+                    or dict(current, estimate=None)
+                    != dict(task['route'], estimate=None)):
                 raise ValueError('Automatic route changed before launch.')
             active = configured_repositories(settings)[task['repo']]
             if (active['path'] != repository['path']
@@ -180,6 +192,15 @@ class Assessment(BaseModel):
     risk: Literal['low', 'medium', 'high']
     has_tests: bool
     requires_investigation: bool
+    pro_review: bool = False
+    flash_only: bool = False
+    batch_size: int = Field(default=1, ge=1, le=10)
+
+
+class BatchItem(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str
+    goal: str
 
 
 SIMPLE_TASKS = {'unit_test', 'crud', 'null_handling', 'sql', 'small_fix'}
@@ -253,17 +274,38 @@ def assess_route(settings, repo, assessment, files, checks, files_count=None,
     model = tier_model(settings, tier)
     if not model:
         return local(f'Модель {tier.title()} отсутствует в настройках.')
+    if assessment.flash_only and (tier != 'flash' or assessment.pro_review):
+        return local('Разрешена только Flash.')
+    if assessment.pro_review and not tier_model(settings, 'pro'):
+        return local('Для предварительного ревью не настроена Pro.')
+    cost = {}
     if config_path:
         ledger = config_path.with_suffix('.budget.json')
         records = read_object(ledger) if ledger.exists() else {}
-        if not budget_available(records, settings, repo):
+        available_rub = budget_available(records, settings, repo)
+        if not available_rub:
             return local('Бюджет исчерпан или зарезервирован.')
+        root = settings.get('runs_dir', '.orchestrator/runs')
+        runs = config_path.parent / Path(root).expanduser()
+        cost = estimate(runs, repo, model, kind, config_path,
+                        assessment.batch_size)
+        saving = cost['codex_savings_percent']
+        if cost['pairs'] >= 5 and saving is not None and saving <= 0:
+            return dict(local('На сопоставимых задачах нет экономии Codex.'),
+                        estimate=cost)
+        projected = cost['worker_rub'] or 0
+        if assessment.pro_review:
+            projected += cost['pro_rub'] or 0
+        if projected > available_rub:
+            return dict(local('Прогноз расходов превышает доступный бюджет.'),
+                        estimate=cost)
     retry = None
-    if rules['escalate'] and tier == 'flash' and rules['attempts'] > 1:
+    if (rules['escalate'] and tier == 'flash' and rules['attempts'] > 1
+            and not assessment.flash_only):
         retry = tier_model(settings, 'pro')
     return {
         'delegate': True, 'model': model, 'max_attempts': rules['attempts'],
-        'retry_model': retry,
+        'retry_model': retry, 'estimate': cost,
         'reason': (
             f'{tier.title()} · {kind}, файлов {count}, '
             f'сложность {assessment.complexity}, '
@@ -288,6 +330,15 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'route_task. Only submit when delegate is true, passing the same '
             'files and checks plus returned routing and model. Use '
             'prepare_task to validate a draft without running it. '
+            'For simple work use local templates without a planning model. '
+            'For larger work call decompose_task on bounded requirements. '
+            'Use start_task_graph for authorized parallel execution. '
+            'Review each full patch before decide_graph_node. '
+            'Keep local and blocked groups with Codex. Validate each ready '
+            'group with route_task before submitting, only when authorized. '
+            'Pass batch_size to route_task for independent same-scope '
+            'goals, then prepare_batch. Set pro_review only when approved. '
+            'Use pre_review_task only for explicitly authorized Pro review. '
             'Poll get_task_status with the returned ID. When finished, read '
             'get_task_result(compact=true) and every get_task_diff page. '
             'Request full results for diagnostics. get_relevant_diff is '
@@ -395,7 +446,6 @@ def create_server(config, jobs, *, allow_file_selection=False):
             **discover(path, base, paths, goal, seeds, limit),
         }
 
-    @mcp.tool
     def prepare_task(repo: str, goal: str, acceptance: list[str],
                      files: list[str], checks: list[str], routing: Assessment,
                      base_ref: str = 'HEAD', baseline: bool = True) -> dict:
@@ -419,12 +469,70 @@ def create_server(config, jobs, *, allow_file_selection=False):
         return {
             'delegate': True, 'reason': decision['reason'],
             'submission': {
-                'repo': repo, 'goal': goal, 'acceptance': criteria,
+                'repo': repo, 'goal': goal,
+                'acceptance': template(routing.task_type, criteria),
                 'files': files, 'checks': checks, 'base_ref': base,
                 'baseline': baseline, 'model': decision['model'],
                 'routing': decision['routing'],
             },
         }
+
+    mcp.tool(prepare_task)
+
+    def prepare_batch(repo: str, items: list[BatchItem], files: list[str],
+                      checks: list[str], routing: Assessment,
+                      base_ref: str = 'HEAD') -> dict:
+        """One draft for independent goals sharing files, checks and risk."""
+        goal = batch(routing.task_type, [item.model_dump() for item in items])
+        routing = routing.model_copy(update={'batch_size': len(items)})
+        return prepare_task(
+            repo, goal, ['Meet every numbered or labelled requirement.'],
+            files, checks, routing, base_ref,
+        )
+
+    mcp.tool(prepare_batch)
+
+    def decompose_task(
+        repo: str, goal: str, files: list[str], checks: list[str],
+        risk: Literal['low', 'medium', 'high'], requires_investigation: bool,
+        base_ref: str = 'HEAD', max_batch: int = 10, flash_only: bool = True,
+    ) -> dict:
+        """Local plan only. Use bullets or sentences and explicit scope.
+
+        Review every group. Only ready groups have submit_task arguments.
+        Replan blocked items after prerequisite changes are verified.
+        """
+        if not 1 <= max_batch <= 10:
+            raise ToolError('Use max_batch between 1 and 10')
+        files = list(dict.fromkeys(strings(files, 'files')))
+        checks = list(dict.fromkeys(strings(checks, 'checks')))
+        _, _, _, base, _ = scope(repo, base_ref, files)
+        groups = decompose(
+            required_text(goal, 'goal'), files, risk=risk,
+            investigation=requires_investigation, max_batch=max_batch,
+        )
+        for group in groups:
+            if group['state'] != 'candidate':
+                continue
+            routing = Assessment(
+                task_type=group['task_type'], complexity='auto', risk=risk,
+                has_tests=True, requires_investigation=requires_investigation,
+                flash_only=flash_only, batch_size=len(group['items']),
+            )
+            draft = prepare_batch(
+                repo, [BatchItem(**item) for item in group['items']],
+                group['files'], checks, routing, base,
+            )
+            group.update(draft)
+            group['state'] = 'ready' if draft['delegate'] else 'local'
+        return {
+            'repo': repo, 'base_ref': base, 'groups': groups,
+            'requirements': sum(len(g['items']) for g in groups),
+            'counts': {state: sum(g['state'] == state for g in groups)
+                       for state in ('ready', 'blocked', 'local')},
+        }
+
+    mcp.tool(decompose_task)
 
     @mcp.tool
     def route_task(repo: str, task_type: str,
@@ -433,7 +541,9 @@ def create_server(config, jobs, *, allow_file_selection=False):
                    requires_investigation: bool,
                    files: list[str] | None = None,
                    checks: list[str] | None = None,
-                   files_count: int | None = None) -> dict:
+                   files_count: int | None = None,
+                   pro_review: bool = False, batch_size: int = 1,
+                   flash_only: bool = False) -> dict:
         """Local preview only. Use unit_test, crud, null_handling, sql,
         small_fix, refactor, traceback_fix or integration. Other types stay
         with Codex. Prefer exact files. Count alone is an estimate.
@@ -441,17 +551,20 @@ def create_server(config, jobs, *, allow_file_selection=False):
         assessment = Assessment(
             task_type=task_type, complexity=complexity, risk=risk,
             has_tests=has_tests, requires_investigation=requires_investigation,
+            pro_review=pro_review, batch_size=batch_size,
+            flash_only=flash_only,
         )
         return assess_route(read_object(config), repo, assessment,
                             files, checks, files_count, config)
 
-    def submit_task(repo: str, goal: str, acceptance: list[str],
+    def submit(repo: str, goal: str, acceptance: list[str],
                     checks: list[str] | None = None, base_ref: str = 'HEAD',
                     model: str | None = None,
                     source: Literal['mcp', 'gui'] = 'mcp',
                     baseline: bool | None = None,
                     files: list[str] | None = None,
-                    routing: Assessment | None = None) -> dict:
+                    routing: Assessment | None = None, *,
+                    graph_job=None) -> dict:
         """Use saved settings. Files may narrow the configured file list."""
         settings = read_object(config)
         models = configured_models(settings)
@@ -462,6 +575,10 @@ def create_server(config, jobs, *, allow_file_selection=False):
         if routing is not None:
             if not files or not checks:
                 raise ToolError('Automatic tasks require files and checks.')
+            if routing.batch_size > 1:
+                ids = re.findall(r'(?m)^\[([^\]\r\n]+)\] ', goal)
+                if len(set(ids)) != routing.batch_size:
+                    raise ToolError('Batch changed. Use prepare_batch.')
             decision = assess_route(settings, repo, routing, files, checks,
                                     config_path=config)
             if not decision['delegate']:
@@ -469,6 +586,8 @@ def create_server(config, jobs, *, allow_file_selection=False):
             if model is not None and model != decision['model']:
                 raise ToolError('Model selection changed. Call route_task.')
             model = decision['model']
+            acceptance = template(routing.task_type,
+                                  strings(acceptance, 'acceptance'))
             if baseline is None:
                 baseline = True
         field = check_field(repository)
@@ -505,7 +624,7 @@ def create_server(config, jobs, *, allow_file_selection=False):
             if set(files) - set(available):
                 raise ToolError('Some files are unavailable at this Git ref.')
             worker_files = list(dict.fromkeys(files))
-        task_id = uuid4().hex
+        task_id = graph_job['task_id'] if graph_job else uuid4().hex
         folder = jobs / task_id
         folder.mkdir()
         write_json(folder / 'task.json', {
@@ -515,6 +634,7 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'source': source,
             'baseline': baseline,
             'route': decision,
+            'graph_id': graph_job['graph_id'] if graph_job else None,
         })
         write_json(folder / 'repository.json', {
             'path': repository['path'],
@@ -531,11 +651,11 @@ def create_server(config, jobs, *, allow_file_selection=False):
             )}
         command = [
             sys.executable, '-m', 'orchestrator_mcp', '--config', str(config),
-            '--run-job', str(folder),
+            '--jobs-dir', str(jobs), '--run-job', str(folder),
         ]
         try:
             with (folder / 'runner.log').open('wb') as log:
-                active[task_id] = subprocess.Popen(
+                active[task_id] = start_worker(
                     command, stdin=subprocess.DEVNULL, stdout=log,
                     stderr=subprocess.STDOUT, **options,
                 )
@@ -546,7 +666,17 @@ def create_server(config, jobs, *, allow_file_selection=False):
             return {'task_id': task_id, 'state': 'failed', 'error': str(error)}
         return {'task_id': task_id, 'state': 'queued'}
 
-    mcp.tool(submit_task)
+    @mcp.tool
+    def submit_task(repo: str, goal: str, acceptance: list[str],
+                    checks: list[str] | None = None, base_ref: str = 'HEAD',
+                    model: str | None = None,
+                    source: Literal['mcp', 'gui'] = 'mcp',
+                    baseline: bool | None = None,
+                    files: list[str] | None = None,
+                    routing: Assessment | None = None) -> dict:
+        """Use saved settings. Files may narrow the configured file list."""
+        return submit(repo, goal, acceptance, checks, base_ref, model,
+                      source, baseline, files, routing)
 
     def finished(task_id):
         state = task_status(task_id)
@@ -575,6 +705,21 @@ def create_server(config, jobs, *, allow_file_selection=False):
                         'reason': str(error)}
             write_json(folder / 'preflight.json', details)
             return {'task_id': task_id, 'eligible': True, **details}
+
+    @mcp.tool
+    def pre_review_task(task_id: str, patch_sha256: str,
+                        authorized: bool) -> dict:
+        """Paid Pro advice on scoped diff and goals. Final review required."""
+        folder, report = finished(task_id)
+        routing = (report.get('route') or {}).get('routing', {})
+        if not authorized or not routing.get('pro_review'):
+            raise ToolError('Pro review was not authorized')
+        model = tier_model(read_object(config), 'pro')
+        if not model:
+            raise ToolError('Pro model missing')
+        with locked_config(folder / 'pro-review.json'):
+            return pro_review(config, folder, report, model, patch_sha256,
+                              write_json)
 
     @mcp.tool
     def apply_task(task_id: str, patch_sha256: str, reviewed: bool) -> dict:
@@ -628,7 +773,7 @@ def create_server(config, jobs, *, allow_file_selection=False):
                 or repository_files(repo, 'HEAD')[0] != report['base_commit']):
             raise ToolError('Cannot retry with this scope or base')
         route = task.get('route')
-        result = submit_task(
+        result = submit(
             task['repo'], task['goal'] + '\n\nReview feedback: ' + feedback,
             task['acceptance'], task['checks'], report['base_commit'],
             task['model'], baseline=task['baseline'], files=files,
@@ -705,6 +850,143 @@ def create_server(config, jobs, *, allow_file_selection=False):
             return {'task_id': task_id, **state, 'cancel_requested': True}
         return {'task_id': task_id, **state}
 
+    graphs = Graphs(jobs.with_name(jobs.name + '-graphs'), write_json)
+
+    def graph_status(task_id):
+        try:
+            return task_status(task_id)
+        except ToolError as error:
+            raise ValueError(str(error)) from error
+
+    def launch_graph_node(graph, node):
+        repo = graph['repo']
+        options = graph['options']
+        try:
+            _, entry, path, original, _ = scope(
+                repo, graph['base_ref'], node['files'],
+            )
+        except ToolError as error:
+            raise ValueError(str(error)) from error
+        if (str(path) != options['path']
+                or set(options['checks']) - entry.get(check_field(entry), {})
+                or check_digest(entry, options['checks'])
+                != options['digest']):
+            raise ValueError('Repository or checks changed')
+        if resolve_base(path, 'HEAD', run_environment()) != original:
+            raise ValueError('Repository HEAD changed after graph creation')
+        dirty = git(path, '--no-optional-locks', '--literal-pathspecs',
+                    'status', '--porcelain', '--', *node['files'],
+                    env=run_environment())
+        if dirty:
+            raise ValueError('Local changes in selected files')
+        ids = set(node['depends_on'])
+        predecessors = []
+        for parent in reversed(graph['groups']):
+            if parent['id'] in ids:
+                ids.update(parent['depends_on'])
+                predecessors.append(parent)
+        base = integrate(path, original, reversed(predecessors),
+                         graphs.path(graph['graph_id']).parent)
+        routing = Assessment(
+            task_type=node['task_type'], complexity='auto',
+            risk=options['risk'], has_tests=True,
+            requires_investigation=False, flash_only=options['flash_only'],
+            batch_size=len(node['items']),
+        )
+        try:
+            return submit(
+                repo, batch(node['task_type'], node['items']),
+                ['Meet every numbered or labelled requirement.'],
+                checks=options['checks'], files=node['files'], base_ref=base,
+                baseline=True, routing=routing,
+                graph_job=dict(task_id=node['task_id'],
+                               graph_id=graph['graph_id']),
+            )
+        except ToolError as error:
+            raise ValueError(str(error)) from error
+
+    def tick(graph_id, action=None):
+        return graphs.tick(graph_id, graph_status, launch_graph_node, action)
+
+    @mcp.tool
+    def get_task_graph_diff(graph_id: str, offset: int = 0) -> dict:
+        """Page the combined diff after every node has been accepted."""
+        graph = read_object(graphs.path(graph_id))
+        if graph['cancelled'] or any(
+            node['state'] != 'accepted' for node in graph['groups']
+        ):
+            raise ToolError('Graph still has unresolved nodes')
+        repo = Path(graph['options']['path'])
+        base = graph['base_ref']
+        tip = integrate(repo, base, graph['groups'],
+                        graphs.path(graph_id).parent)
+        data = git(repo, 'diff', '--binary', '--full-index', '--no-ext-diff',
+                   '--no-textconv', base, tip, env=run_environment())
+        return {'graph_id': graph_id, 'patch_sha256': sha256(data).hexdigest(),
+                **page(data, offset)}
+
+    @mcp.tool
+    def start_task_graph(
+        repo: str, goal: str, files: list[str], checks: list[str],
+        risk: Literal['low', 'medium', 'high'], requires_investigation: bool,
+        authorized: bool, base_ref: str = 'HEAD', max_batch: int = 10,
+        flash_only: bool = True, max_parallel: int = 2,
+    ) -> dict:
+        """Start a reviewed plan. Authorization covers every worker group."""
+        if not authorized or not 1 <= max_parallel <= 8:
+            raise ToolError('Authorize graph execution and use 1–8 workers')
+        plan = decompose_task(
+            repo, goal, files, checks, risk, requires_investigation,
+            base_ref, max_batch, flash_only,
+        )
+        _, entry, path, _, _ = scope(repo, plan['base_ref'], files)
+        opts = dict(checks=checks, risk=risk, flash_only=flash_only,
+                    path=str(path), digest=check_digest(entry, checks))
+        return tick(graphs.create(plan, opts, max_parallel))
+
+    @mcp.tool
+    def get_task_graph(graph_id: str) -> dict:
+        """Reconcile saved status and dispatch newly available work."""
+        return tick(graph_id)
+
+    @mcp.tool
+    def decide_graph_node(
+        graph_id: str, node_id: str, patch_sha256: str,
+        decision: Literal['accepted', 'rejected'],
+    ) -> dict:
+        """Record full Codex review. Acceptance releases dependent work."""
+        def decide(graph):
+            node = next((g for g in graph['groups'] if g['id'] == node_id),
+                        None)
+            if graph['cancelled'] or not node:
+                raise ToolError('Graph cancelled or node unknown')
+            if node['state'] == decision and node['digest'] == patch_sha256:
+                return
+            if node['state'] != 'ready_for_review':
+                raise ToolError('Node is not ready for review')
+            folder, report = finished(node['task_id'])
+            if not patch_sha256 or report['patch_sha256'] != patch_sha256:
+                raise ToolError('Review the exact patch first')
+            if decision == 'accepted':
+                details = review(config, folder, report, graph_base=True)
+                if set(details['files']) - set(node['files']):
+                    raise ToolError('Patch exceeds node scope')
+            node.update(state=decision, digest=patch_sha256)
+        return tick(graph_id, decide)
+
+    @mcp.tool
+    def cancel_task_graph(graph_id: str) -> dict:
+        """Cancel active children and prevent future graph submissions."""
+        def cancel(graph):
+            graph['cancelled'] = True
+            for node in graph['groups']:
+                if node['state'] == 'waiting':
+                    node['state'] = 'cancelled'
+                elif node['state'] in ('queued', 'running'):
+                    folder = open_job(jobs, node['task_id'])
+                    (folder / 'cancel.requested').touch(exist_ok=True)
+        return tick(graph_id, cancel)
+
     def result_for(task_id, compact):
         state = task_status(task_id)
         if state['state'] != 'finished':
@@ -718,6 +1000,9 @@ def create_server(config, jobs, *, allow_file_selection=False):
         report['review'] = review_state(path.parent)
         report['applied'] = (path.parent / 'applied.json').exists()
         report['cleaned'] = (path.parent / 'cleaned.json').exists()
+        advice = path.parent / 'pro-review.json'
+        if advice.exists():
+            report['pro_review'] = read_object(advice)
         if report['review'] == 'rework':
             report['review_reason'] = read_object(
                 path.parent / 'review.json',
@@ -844,10 +1129,17 @@ def main(argv=None):
     if args.config is None:
         parser.error('--config is required to start MCP')
     config = args.config.resolve()
-    if args.run_job:
-        run_job(args.run_job.resolve(), config)
-        return
     jobs = args.jobs_dir or config.parent / '.orchestrator/mcp-jobs'
+    if args.run_job:
+        folder = args.run_job.resolve()
+        run_job(folder, config)
+        graph_id = read_object(folder / 'task.json').get('graph_id')
+        if graph_id:
+            async def advance():
+                async with Client(create_server(config, jobs.resolve())) as c:
+                    await c.call_tool('get_task_graph', {'graph_id': graph_id})
+            asyncio.run(advance())
+        return
     create_server(
         config, jobs.resolve(), allow_file_selection=args.allow_file_selection,
     ).run(

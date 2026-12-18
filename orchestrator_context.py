@@ -104,6 +104,11 @@ def summary(report):
         ],
         'has_patch': bool(report.get('diff_stat')),
     }
+    if report.get('pro_review'):
+        result['pro_review'] = {
+            k: v for k, v in report['pro_review'].items()
+            if k in ('accepted', 'cost_rub', 'status')
+        }
     for key in ('elapsed_seconds', 'patch_sha256', 'cost_rub',
                 'cost_incomplete', 'review', 'applied', 'cleaned'):
         if report.get(key) is not None:

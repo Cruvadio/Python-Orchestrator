@@ -17,6 +17,20 @@ def valid_amount(value):
 
 
 def proxy_cost(folder, report):
+    amount, partial = worker_cost(folder, report)
+    path = folder / 'pro-review.json'
+    if not path.exists():
+        return amount, partial
+    try:
+        fee = read_object(path).get('cost_rub')
+    except (ValueError, OSError):
+        return amount, True
+    if not valid_amount(fee):
+        return amount, True
+    return float(Decimal(str(amount or 0)) + Decimal(str(fee))), partial
+
+
+def worker_cost(folder, report):
     """Prefer the run total. Older runs may have only per-request records."""
     amount = report.get('cost_rub')
     if valid_amount(amount) and (amount or not report.get('cost_incomplete')):
