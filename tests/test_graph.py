@@ -72,6 +72,36 @@ class GraphTest(unittest.TestCase):
         self.tick(graph_id)
         self.assertEqual(self.launches, ['a'])
 
+    def test_cancel_while_child_active_survives_reload(self):
+        graph_id = self.create(parallel=1)
+        a, b, c = self.tick(graph_id)
+        self.assertEqual(self.launches, ['a'])
+        self.assertEqual(
+            [(group['id'], group['state']) for group in (a, b, c)],
+            [('a', 'queued'), ('b', 'waiting'), ('c', 'waiting')],
+        )
+
+        def cancel_active(graph):
+            graph['cancelled'] = True
+            graph['groups'][0]['state'] = 'cancelled'
+
+        self.tick(graph_id, cancel_active)
+        self.graphs = Graphs(self.root, write_json)
+        graph = self.graphs.tick(
+            graph_id, self.statuses.__getitem__, self.launch, None,
+        )
+        self.assertIs(graph['cancelled'], True)
+        self.assertEqual(len(graph['groups']), 3)
+        self.assertEqual(
+            [group['id'] for group in graph['groups']],
+            ['a', 'b', 'c'],
+        )
+        self.assertEqual(graph['groups'][0]['state'], 'cancelled')
+        self.assertEqual(self.launches, ['a'])
+        self.assertNotIn(
+            'queued', [group['state'] for group in graph['groups']],
+        )
+
     def test_transitive_rejection_blocks_descendants(self):
         groups = [dict(id=node, depends_on=deps, state='ready')
                   for node, deps in [
