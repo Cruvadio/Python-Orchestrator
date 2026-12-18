@@ -109,7 +109,11 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                 '    time.sleep(30)\n'
                 '    sys.exit(0)\n'
                 'retry = "Expected 80, got 100" in sys.argv[-1]\n'
-                'Path("value.txt").write_text("80" if retry else "100")\n'
+                'value = "80" if retry else "100"\n'
+                'for limit in ("90", "95"):\n'
+                '    if "Set fixture to " + limit in sys.argv[-1]:\n'
+                '        value = limit\n'
+                'Path("value.txt").write_text(value)\n'
                 'print(\'{"type":"text"}\')\n',
                 encoding='utf-8',
             )
@@ -119,7 +123,8 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                 'from pathlib import Path; '
                 'value = Path("value.txt").read_text(); '
                 'print("value=" + value); '
-                'assert value in ("0", "80"), "Expected 80, got 100"',
+                'assert value in ("0", "80", "90", "95"), '
+                '"Expected 80, got 100"',
             ]}
             settings.write_text(json.dumps({
                 'repositories': {},
@@ -394,6 +399,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                     path.write_bytes(original)
                     applied = await call(session, 'apply_task', args)
                     self.assertTrue(applied['applied'])
+                    self.assertNotIn('commit', applied)
                     await blocked('apply_task', args)
                     self.assertEqual(value.read_text(), '80')
                     self.assertEqual(other.read_text(), 'my change')
@@ -453,3 +459,69 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(untracked.read_text(), 'untracked')
                     self.assertEqual(await call(session, 'commit_task', task),
                                      committed)
+
+                    async def next_patch(limit):
+                        submitted = await call(session, 'submit_task', dict(
+                            task_args, goal=f'Set fixture to {limit}',
+                            files=['value.txt'],
+                        ))
+                        job = {'task_id': submitted['task_id']}
+                        for _ in range(150):
+                            status = await call(session, 'get_task_status',
+                                                job)
+                            if status['state'] == 'finished':
+                                break
+                            await asyncio.sleep(0.1)
+                        self.assertEqual(status['outcome'], 'ready_for_review')
+                        review = await call(session, 'review_task', job)
+                        self.assertTrue(review['eligible'], review)
+                        return dict(job, reviewed=True, commit=True,
+                                    patch_sha256=review['patch_sha256'])
+
+                    combined = await next_patch('90')
+                    parent = git_output('rev-parse', 'HEAD')
+                    await blocked('apply_task', dict(combined, reviewed=False))
+                    await blocked('apply_task', dict(combined, message=' '))
+                    self.assertEqual(value.read_text(), '80')
+                    result = await call(session, 'apply_task', dict(
+                        combined, message='Apply and commit 90',
+                    ))
+                    self.assertTrue(result['applied'])
+                    self.assertEqual(result['files'], ['value.txt'])
+                    self.assertEqual(result['commit'].encode(),
+                                     git_output('rev-parse', 'HEAD'))
+                    self.assertEqual(git_output('rev-parse', 'HEAD^'), parent)
+                    self.assertEqual(git_output('log', '-1', '--format=%s'),
+                                     b'Apply and commit 90')
+                    replay = await call(session, 'apply_task', combined)
+                    self.assertEqual(replay, result)
+
+                    recover = await next_patch('95')
+                    parent = git_output('rev-parse', 'HEAD')
+                    git_output('config', 'gpg.program',
+                               str(root / 'missing-gpg'))
+                    git_output('config', 'commit.gpgsign', 'true')
+                    denied = await session.call_tool('apply_task', recover)
+                    self.assertTrue(denied.isError)
+                    self.assertIn('Patch applied.', denied.content[0].text)
+                    self.assertEqual(value.read_text(), '95')
+                    self.assertEqual(git_output('rev-parse', 'HEAD'), parent)
+                    git_output('config', 'commit.gpgsign', 'false')
+                    value.write_text('local edit after apply')
+                    await blocked('apply_task', recover)
+                    self.assertEqual(value.read_text(),
+                                     'local edit after apply')
+                    value.write_text('95')
+                    result = await call(session, 'apply_task', recover)
+                    self.assertEqual(result['commit'].encode(),
+                                     git_output('rev-parse', 'HEAD'))
+                    self.assertEqual(git_output('show', 'HEAD:value.txt'),
+                                     b'95')
+                    self.assertEqual(git_output(
+                        'diff', 'HEAD^', 'HEAD', '--name-only'), b'value.txt')
+                    self.assertEqual(git_output(
+                        'diff', '--cached', '--name-only'), b'other.txt')
+                    self.assertEqual(git_output('show', ':other.txt'),
+                                     b'my change')
+                    self.assertEqual(other.read_text(), 'new unstaged edit')
+                    self.assertEqual(untracked.read_text(), 'untracked')

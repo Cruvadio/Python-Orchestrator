@@ -345,7 +345,8 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'only a preview. For authorized '
             'edits use review_task, review the entire patch and criteria, '
             'then apply_task with the reviewed digest and verify locally. '
-            'Call commit_task only when a local commit is authorized. '
+            'When a local commit is authorized, use apply_task with '
+            'commit=true or call commit_task after local verification. '
             'Never apply review-only tasks. Never retry or clean up silently.'
         ),
     )
@@ -722,38 +723,65 @@ def create_server(config, jobs, *, allow_file_selection=False):
             return pro_review(config, folder, report, model, patch_sha256,
                               write_json)
 
+    def commit_reviewed(folder, report, message):
+        path = folder / 'committed.json'
+        if path.exists():
+            return read_object(path)
+        details = commit_applied(config, folder, report, message)
+        write_json(path, details)
+        return details
+
+    def commit_message(report, message):
+        if message is None:
+            return f"Apply task {report['id']}"
+        return required_text(message, 'message')
+
     @mcp.tool
-    def apply_task(task_id: str, patch_sha256: str, reviewed: bool) -> dict:
-        """Apply authorized edits after Codex review. No staging/commit."""
+    def apply_task(task_id: str, patch_sha256: str, reviewed: bool,
+                   commit: bool = False, message: str | None = None) -> dict:
+        """Apply reviewed edits. Set commit=true for an authorized commit."""
         with locked_config(config):
             folder, report = finished(task_id)
             with locked_config(folder / 'review.json'):
-                receipt = folder / 'preflight.json'
-                if (not reviewed or not receipt.is_file()
-                        or patch_sha256 != report.get('patch_sha256')
-                        or read_object(receipt)['patch_sha256']
-                        != patch_sha256):
+                if not reviewed or patch_sha256 != report.get('patch_sha256'):
                     raise ToolError('Review the exact patch first')
-                details = review(config, folder, report, apply=True)
-                write_json(folder / 'applied.json', details)
-                return {'task_id': task_id, 'applied': True,
-                        **{k: v for k, v in details.items()
-                           if k != 'file_hashes'}}
+                if message is not None and not commit:
+                    raise ToolError('A commit message requires commit=true')
+                subject = commit_message(report, message) if commit else None
+                applied = folder / 'applied.json'
+                if commit and applied.is_file():
+                    details = read_object(applied)
+                    if details.get('patch_sha256') != patch_sha256:
+                        raise ToolError('Applied patch does not match review')
+                else:
+                    receipt = folder / 'preflight.json'
+                    if (not receipt.is_file()
+                            or read_object(receipt)['patch_sha256']
+                            != patch_sha256):
+                        raise ToolError('Review the exact patch first')
+                    details = review(config, folder, report, apply=True)
+                    write_json(applied, details)
+                result = {'task_id': task_id, 'applied': True,
+                          **{k: v for k, v in details.items()
+                             if k != 'file_hashes'}}
+                if commit:
+                    try:
+                        result.update(commit_reviewed(folder, report, subject))
+                    except (ValueError, OSError,
+                            subprocess.SubprocessError) as error:
+                        raise ToolError(
+                            f'Patch applied. Commit step failed: {error}',
+                        ) from error
+                return result
 
     @mcp.tool
     def commit_task(task_id: str, message: str | None = None) -> dict:
         """Commit a reviewed, applied patch locally when authorized."""
         with locked_config(config):
             folder, report = finished(task_id)
-            path = folder / 'committed.json'
             with locked_config(folder / 'review.json'):
-                if path.exists():
-                    details = read_object(path)
-                else:
-                    subject = (f"Apply task {report['id']}" if message is None
-                               else required_text(message, 'message'))
-                    details = commit_applied(config, folder, report, subject)
-                    write_json(path, details)
+                subject = commit_message(report, message)
+                details = commit_reviewed(folder, report, subject)
                 return {'task_id': task_id, **details}
 
     @mcp.tool
