@@ -76,6 +76,59 @@ def inspect_patch(repo, base, allowed, patch, env):
     return files
 
 
+def file_hashes(repo, files):
+    hashes = {}
+    for name in files:
+        path = repo / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError('Missing file or redirected path')
+        hashes[name] = sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def commit_applied(config, folder, report, message):
+    receipt = folder / 'applied.json'
+    if not receipt.is_file():
+        raise ValueError('Apply the reviewed patch first')
+    applied = read_object(receipt)
+    if not applied.get('file_hashes'):
+        raise ValueError('Application receipt has no file hashes')
+    for key in ('patch_sha256', 'base_commit', 'repo'):
+        if applied.get(key) != report.get(key):
+            raise ValueError('Application receipt does not match the report')
+    repo, entry = target(config, report)
+    data = archive(folder, report)
+    allowed = set(report.get('worker_files') or [])
+    allowed &= set(entry.get('worker_files') or [])
+    base = report['base_commit']
+    env = dict(run_environment(), GIT_LITERAL_PATHSPECS='1')
+    if resolve_base(repo, 'HEAD', env) != base:
+        raise ValueError('HEAD changed since applying the patch')
+    with TemporaryDirectory(dir=folder) as temp:
+        patch = Path(temp) / 'verified.patch'
+        patch.write_bytes(data)
+        private = dict(env, GIT_INDEX_FILE=str(Path(temp) / 'index'))
+        files = inspect_patch(repo, base, allowed, patch, private)
+        if files != applied.get('files'):
+            raise ValueError('Applied files do not match the patch')
+        expected = git(repo, 'write-tree', env=private).strip()
+        git(repo, 'add', '-u', '--', *files, env=private)
+        if (git(repo, 'write-tree', env=private).strip() != expected
+                or file_hashes(repo, files) != applied['file_hashes']):
+            raise ValueError('Target files changed after applying the patch')
+        if git(repo, 'diff', '--cached', '--name-only', base, '--',
+               *files, env=env):
+            raise ValueError('Staged changes in target files')
+        git(repo, 'commit', '--only', '-m', message, '--', *files, env=env)
+    commit = resolve_base(repo, 'HEAD', env)
+    tree = git(repo, 'rev-parse', f'{commit}^{{tree}}', env=env).strip()
+    parent = git(repo, 'rev-list', '--parents', '-n', '1', commit, env=env)
+    if tree != expected or parent.decode().split() != [commit, base]:
+        raise ValueError(f'Commit {commit} differs from reviewed patch')
+    return {'commit': commit, 'files': files,
+            'patch_sha256': applied['patch_sha256']}
+
+
 def review(config, folder, report, *, apply=False, graph_base=False):
     if (report['status'] != 'ready_for_review'
             or not report.get('attempts')):
@@ -133,8 +186,11 @@ def review(config, folder, report, *, apply=False, graph_base=False):
         git(repo, *args, '--check', str(patch), env=private)
         if apply:
             git(repo, *args, str(patch), env=private)
-    return {'files': files, 'patch_sha256': report['patch_sha256'],
-            'base_commit': base, 'repo': report['repo']}
+    details = {'files': files, 'patch_sha256': report['patch_sha256'],
+               'base_commit': base, 'repo': report['repo']}
+    if apply:
+        details['file_hashes'] = file_hashes(repo, files)
+    return details
 
 
 def cleanup(config, folder, report):

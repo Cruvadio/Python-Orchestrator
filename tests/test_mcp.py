@@ -347,6 +347,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(result.isError, result)
 
                     await blocked('apply_task', dict(args, reviewed=False))
+                    await blocked('commit_task', task)
                     await blocked('apply_task', dict(args, patch_sha256='bad'))
                     await call(session, 'reject_task',
                                dict(task, reason='Needs review'))
@@ -413,3 +414,42 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(tree.exists())
                     patch = await call(session, 'get_task_diff', task)
                     self.assertIn('+80', patch['diff'])
+
+                    def git_output(*arguments):
+                        return subprocess.check_output(
+                            ['git', '-C', str(repo), *arguments],
+                        ).strip()
+
+                    git_output('config', 'user.name', 'Test')
+                    git_output('config', 'user.email', 'test@example.invalid')
+                    git_output('config', 'commit.gpgsign', 'false')
+                    head = git_output('rev-parse', 'HEAD')
+                    value.write_text('81')
+                    await blocked('commit_task', task)
+                    self.assertEqual(value.read_text(), '81')
+                    self.assertEqual(head, git_output('rev-parse', 'HEAD'))
+                    value.write_text('80')
+                    git_output('add', 'value.txt')
+                    await blocked('commit_task', task)
+                    git_output('restore', '--staged', '--', 'value.txt')
+                    other.write_text('new unstaged edit')
+                    untracked = repo / 'untracked.txt'
+                    untracked.write_text('untracked')
+                    committed = await call(session, 'commit_task', dict(
+                        task, message='Verify graph commit scope',
+                    ))
+                    self.assertEqual(committed['commit'].encode(),
+                                     git_output('rev-parse', 'HEAD'))
+                    self.assertEqual(git_output('rev-parse', 'HEAD^'), head)
+                    self.assertEqual(git_output(
+                        'diff', 'HEAD^', 'HEAD', '--name-only'), b'value.txt')
+                    self.assertEqual(git_output('show', 'HEAD:value.txt'),
+                                     b'80')
+                    self.assertEqual(git_output(
+                        'diff', '--cached', '--name-only'), b'other.txt')
+                    self.assertEqual(git_output('show', ':other.txt'),
+                                     b'my change')
+                    self.assertEqual(other.read_text(), 'new unstaged edit')
+                    self.assertEqual(untracked.read_text(), 'untracked')
+                    self.assertEqual(await call(session, 'commit_task', task),
+                                     committed)

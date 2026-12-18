@@ -48,7 +48,7 @@ from orchestrator_batch import batch, estimate, pro_review, template
 from orchestrator_plan import decompose
 from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
-from orchestrator_review import cleanup, review, target
+from orchestrator_review import cleanup, commit_applied, review, target
 
 
 LOG_LIMIT = 2_000
@@ -345,6 +345,7 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'only a preview. For authorized '
             'edits use review_task, review the entire patch and criteria, '
             'then apply_task with the reviewed digest and verify locally. '
+            'Call commit_task only when a local commit is authorized. '
             'Never apply review-only tasks. Never retry or clean up silently.'
         ),
     )
@@ -735,7 +736,25 @@ def create_server(config, jobs, *, allow_file_selection=False):
                     raise ToolError('Review the exact patch first')
                 details = review(config, folder, report, apply=True)
                 write_json(folder / 'applied.json', details)
-                return {'task_id': task_id, 'applied': True, **details}
+                return {'task_id': task_id, 'applied': True,
+                        **{k: v for k, v in details.items()
+                           if k != 'file_hashes'}}
+
+    @mcp.tool
+    def commit_task(task_id: str, message: str | None = None) -> dict:
+        """Commit a reviewed, applied patch locally when authorized."""
+        with locked_config(config):
+            folder, report = finished(task_id)
+            path = folder / 'committed.json'
+            with locked_config(folder / 'review.json'):
+                if path.exists():
+                    details = read_object(path)
+                else:
+                    subject = (f"Apply task {report['id']}" if message is None
+                               else required_text(message, 'message'))
+                    details = commit_applied(config, folder, report, subject)
+                    write_json(path, details)
+                return {'task_id': task_id, **details}
 
     @mcp.tool
     def reject_task(task_id: str, reason: str) -> dict:
@@ -999,6 +1018,9 @@ def create_server(config, jobs, *, allow_file_selection=False):
         report = read_object(path)
         report['review'] = review_state(path.parent)
         report['applied'] = (path.parent / 'applied.json').exists()
+        committed = path.parent / 'committed.json'
+        if committed.is_file():
+            report['commit'] = read_object(committed)['commit']
         report['cleaned'] = (path.parent / 'cleaned.json').exists()
         advice = path.parent / 'pro-review.json'
         if advice.exists():
