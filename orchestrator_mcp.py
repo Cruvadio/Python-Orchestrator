@@ -48,7 +48,9 @@ from orchestrator_batch import batch, estimate, pro_review, template
 from orchestrator_plan import decompose
 from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
-from orchestrator_review import cleanup, commit_applied, review, target
+from orchestrator_review import (
+    cleanup, commit_applied, review, target, test_review_input,
+)
 
 
 LOG_LIMIT = 2_000
@@ -329,6 +331,8 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'For authorized Flash tasks execute_task handles routing, '
             'baseline, work and checks. Automatic writes require explicit '
             'authorization and repository policy. '
+            'Use prepare_test_review for one combined review and repair '
+            'of appended tests. Verify corrections separately. '
             'For automatic delegation first use '
             'route_task. Only submit when delegate is true, passing the same '
             'files and checks plus returned routing and model. Use '
@@ -698,6 +702,17 @@ def create_server(config, jobs, *, allow_file_selection=False):
         if report['id'] != folder.name:
             raise ToolError('Report ID mismatch')
         return folder, report
+
+    @mcp.tool
+    def prepare_test_review(task_id: str, patch_sha256: str,
+                            expected_tests: list[str]) -> dict:
+        """Prepare one Codex review-and-repair turn. No provider or writes."""
+        folder, report = finished(task_id)
+        if patch_sha256 != report.get('patch_sha256'):
+            raise ToolError('Review the exact patch first')
+        with locked_config(config):
+            request = test_review_input(config, folder, report, expected_tests)
+        return dict(request, task_id=task_id, patch_sha256=patch_sha256)
 
     @mcp.tool
     def review_task(task_id: str) -> dict:

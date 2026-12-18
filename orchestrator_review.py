@@ -9,6 +9,7 @@ import subprocess
 import sysconfig
 from tempfile import TemporaryDirectory
 
+from orchestrator_assertions import review_request, row_issues
 from orchestrator import (
     check_digest, check_field, config_path, configured_repositories,
     git, read_object,
@@ -78,6 +79,38 @@ def inspect_patch(repo, base, allowed, patch, env):
     if not files:
         raise ValueError('Empty patch')
     return files
+
+
+def test_review_input(config, folder, report, names):
+    """Derive review input from the archived diff in a private index."""
+    repo, entry = target(config, report)
+    allowed = set(entry.get('worker_files') or [])
+    allowed &= set(report.get('worker_files') or [])
+    data = archive(folder, report)
+    if (len(allowed) != 1 or len(data) > 64000
+            or report['status'] not in ('ready_for_review', 'checks_failed')
+            or not 1 <= len(names) <= 10
+            or any(not re.fullmatch(r'test_\w+', n) for n in names)
+            or any(SECRET.search(line) for line in data.decode().splitlines()
+                   if line.startswith('+'))):
+        raise ValueError('Outside scoped test review')
+    base = report['base_commit']
+    with TemporaryDirectory(dir=folder) as temp:
+        patch = Path(temp) / 'verified.patch'
+        patch.write_bytes(data)
+        private = dict(run_environment(), GIT_INDEX_FILE=str(Path(temp)
+                                                              / 'index'))
+        name, = inspect_patch(repo, base, allowed, patch, private)
+        if not re.fullmatch(r'(?:.*/)?test_\w+\.py', name):
+            raise ValueError('Expected a pytest module')
+        before = git(repo, 'show', base + ':' + name, env=private).decode()
+        after = git(repo, 'show', ':' + name, env=private).decode()
+    if not after.startswith(before):
+        raise ValueError('Review changes to existing tests separately')
+    return review_request(
+        after[len(before):], names, report['goal'], report['acceptance'],
+        report['attempts'][-1].get('diagnostics'),
+    )
 
 
 def file_hashes(repo, files):
@@ -154,6 +187,9 @@ def added_tests(before, after, expected, calls):
                    for a, b in zip(old.body, new.body))):
         raise ValueError('Expected exactly the requested new tests')
     for fn in additions:
+        issues = row_issues(fn)
+        if issues:
+            raise ValueError(f'{fn.name}: {issues[0]}')
         if (not fn.name.startswith('test_') or fn.decorator_list
                 or fn.returns or fn.args.defaults or fn.args.kw_defaults
                 or getattr(fn, 'type_params', [])

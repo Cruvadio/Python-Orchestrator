@@ -21,14 +21,13 @@ from orchestrator_mcp import create_server
 OUT = ROOT / 'benchmark-getbi-excel-stage78'
 
 
-async def main(recover=False):
-    control = read_object(OUT / 'codex/measurement.json')
-    draft = read_object(OUT / 'codex/draft.json')
+async def flash_batch(out):
+    draft = read_object(out / 'codex/draft.json')
     if (draft['files'] != [TARGET] or draft['repo'] != REPO
             or draft['base_ref'] != BASE or draft['model'] != MODEL
             or draft['checks'] != ['excel-parser']):
         raise ValueError('Unexpected benchmark scope')
-    folder = OUT / 'delegated'
+    folder = out / 'delegated'
     folder.mkdir(exist_ok=True)
     checkpoint = folder / 'execute.json'
     server = create_server(CONFIG, CONFIG.parent / '.orchestrator/mcp-jobs')
@@ -37,8 +36,6 @@ async def main(recover=False):
             return (await client.call_tool(name, args)).data
 
         if not checkpoint.exists():
-            if recover:
-                raise ValueError('Recovery requires a saved execute result')
             draft.pop('baseline')
             draft.pop('model')
             draft['routing'].update(flash_only=True, pro_review=False)
@@ -52,7 +49,7 @@ async def main(recover=False):
                                 expected_tests=[c['test'] for c in CASES])
             save(checkpoint, result)
         result = read_object(checkpoint)
-        print(result, flush=True)
+        print(result['status'], result['task_id'], flush=True)
         args = {'task_id': result['task_id']}
         state = await call('get_task_status', **args)
         report = read_object(Path(state['report_path']))
@@ -77,6 +74,15 @@ async def main(recover=False):
         check_scope(source, (Path(report['worktree']) / TARGET).read_text(
             encoding='utf8'))
         save(folder / 'run.json', state)
+    return result, report, state, source, repo, diff, draft
+
+
+async def main(recover=False):
+    control = read_object(OUT / 'codex/measurement.json')
+    folder = OUT / 'delegated'
+    if recover and not (folder / 'execute.json').exists():
+        raise ValueError('Recovery requires a saved execute result')
+    result, report, state, source, repo, diff, draft = await flash_batch(OUT)
     done = folder / 'measurement.json'
     if done.exists():
         return

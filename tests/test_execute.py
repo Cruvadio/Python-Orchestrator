@@ -120,6 +120,24 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.file.read_bytes(), self.old)
         self.assertTrue(read_object(self.run / 'review.json')['automatic'])
 
+    async def test_prepare_combined_review_from_archive(self):
+        result = await self.execute()
+        path = self.run / 'report.json'
+        write_json(path, dict(read_object(path), goal='Add test_new',
+                              acceptance=['Check value']))
+        server = create_server(self.config, self.config.parent / 'jobs')
+        args = dict(task_id=result['task_id'], expected_tests=['test_new'],
+                    patch_sha256=result['patch_sha256'])
+        async with Client(server) as client:
+            req = (await client.call_tool('prepare_test_review', args)).data
+            self.assertIn('assert value() == 1', req['prompt'])
+            self.assertNotIn('return 1', req['prompt'])
+            self.assertEqual(req['schema'], {'test_new': 'string'})
+            with self.assertRaises(ToolError):
+                await client.call_tool('prepare_test_review',
+                                       dict(args, patch_sha256='wrong'))
+        self.assertFalse((self.run / 'applied.json').exists())
+
     async def test_lint_blocks_undefined_name(self):
         self.new = self.new.replace(b'value() == 1', b'missing == 1')
         result = await self.execute(auto_review=True, apply=True,
