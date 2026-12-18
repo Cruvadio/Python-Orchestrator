@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from orchestrator import check_digest, git as run_git, run_environment
-from orchestrator_review import review
+from orchestrator_review import commit_applied, review
 
 
 git = partial(run_git, env=run_environment())
@@ -84,6 +84,61 @@ class ReviewTest(unittest.TestCase):
         self.blocked('Staged changes')
         self.commit()
         self.blocked('HEAD changed')
+
+    def test_commit_applied_rejects_changed_head(self):
+        self.make_patch()
+        applied = review(self.config, self.folder, self.report, apply=True)
+        (self.folder / 'applied.json').write_text(json.dumps(applied))
+        self.commit()
+        advanced = git(self.repo, 'rev-parse', 'HEAD')
+        with self.assertRaisesRegex(ValueError, 'HEAD changed'):
+            commit_applied(self.config, self.folder, self.report,
+                           'Should not commit')
+        self.assertEqual(git(self.repo, 'rev-parse', 'HEAD'), advanced)
+        digest = sha256((self.repo / 'target.py').read_bytes()).hexdigest()
+
+        def hashes(value, near_target=False):
+            if isinstance(value, str):
+                is_hash = (len(value) == 64 and
+                           all(c in '0123456789abcdefABCDEF' for c in value))
+                return [value] if near_target and is_hash else []
+            if isinstance(value, dict):
+                direct_target = near_target or any(
+                    isinstance(key, str) and 'target.py' in key
+                    for key in value) or any(
+                    isinstance(item, str) and 'target.py' in item
+                    for item in value.values())
+                found = []
+                for key, item in value.items():
+                    key_target = isinstance(key, str) and 'target.py' in key
+                    child_target = (key_target if isinstance(
+                        item, (dict, list, tuple)) else
+                        direct_target or key_target)
+                    found.extend(hashes(item, child_target))
+                return found
+            if isinstance(value, (list, tuple)):
+                return [item_hash for item in value
+                        for item_hash in hashes(item, near_target)]
+            return []
+
+        def all_hashes(value):
+            if isinstance(value, str):
+                is_hash = (len(value) == 64 and
+                           all(c in '0123456789abcdefABCDEF' for c in value))
+                return [value] if is_hash else []
+            if isinstance(value, dict):
+                return [item_hash for item in value.values()
+                        for item_hash in all_hashes(item)]
+            if isinstance(value, (list, tuple)):
+                return [item_hash for item in value
+                        for item_hash in all_hashes(item)]
+            return []
+
+        stored = hashes(applied)
+        if stored:
+            self.assertEqual(set(stored), {digest})
+        else:
+            self.assertIn(digest, all_hashes(applied))
 
     def test_checks_and_permissions(self):
         self.make_patch()
