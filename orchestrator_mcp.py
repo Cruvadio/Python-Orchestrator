@@ -1,20 +1,53 @@
 import argparse
 import codecs
+from hashlib import sha256
+from getpass import GetPassWarning, getpass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+from time import sleep
+from typing import Literal
 from uuid import UUID, uuid4
+import warnings
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import BaseModel, ConfigDict
 
-from orchestrator import read_object, run_task, tail
+from orchestrator import (
+    PROXYAPI_KEY,
+    PROXYAPI_SERVICE,
+    RunControl,
+    automation,
+    budget_available,
+    check_field,
+    config_path,
+    configured_models,
+    configured_repositories,
+    git,
+    locked_config,
+    proxyapi_keyring,
+    read_object,
+    repository_files,
+    required_text,
+    resolve_base,
+    run_environment,
+    run_task,
+    safe_worker_path,
+    strings,
+    tail,
+)
+from orchestrator_context import discover, relevant, summary
+from orchestrator_stats import proxy_cost, review_state, statistics
+from orchestrator_review import cleanup, review, target
 
 
 LOG_LIMIT = 2_000
 DIFF_PAGE_SIZE = 8_000
+RUN_ID_PATTERN = re.compile(r'orchestrator-[0-9a-f]{12}')
 
 
 def write_json(path, value):
@@ -23,19 +56,55 @@ def write_json(path, value):
         json.dumps(value, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',
     )
-    pending.replace(path)
+    for attempt in range(5):
+        try:
+            pending.replace(path)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            sleep(0.03)
 
 
 def run_job(folder, config):
     status_path = folder / 'status.json'
-    write_json(status_path, {'state': 'running'})
+    cancel_path = folder / 'cancel.requested'
+
+    def publish(stages):
+        write_json(status_path, {
+            'state': 'running', 'phase': stages[-1], 'stages': stages,
+        })
+
+    control = RunControl(cancelled=cancel_path.is_file, on_progress=publish)
     try:
-        run_dir, report = run_task(folder / 'task.json', config)
+        saved = folder / 'repository.json'
+        repository = read_object(saved) if saved.is_file() else None
+        task = read_object(folder / 'task.json')
+        if task.get('route'):
+            settings = read_object(config)
+            assessment = Assessment(**task['route']['routing'])
+            current = assess_route(
+                settings, task['repo'], assessment,
+                repository['worker_files'], task['checks'],
+            )
+            if current != task['route']:
+                raise ValueError('Automatic route changed before launch.')
+            active = configured_repositories(settings)[task['repo']]
+            if (active['path'] != repository['path']
+                    or active['isolation'] != repository['isolation']):
+                raise ValueError('Repository settings changed before launch.')
+        run_dir, report = run_task(
+            folder / 'task.json', config, repository=repository,
+            control=control,
+        )
         report_path = run_dir / 'report.json'
+        if task.get('route'):
+            report['route'] = task['route']
         write_json(report_path, report)
         write_json(status_path, {
             'state': 'finished', 'outcome': report['status'],
             'report_path': str(report_path),
+            'stages': report['stages'],
         })
     except Exception as error:
         write_json(status_path, {
@@ -55,21 +124,185 @@ def open_job(jobs, task_id):
     return folder
 
 
-def create_server(config, jobs):
-    repositories = read_object(config).get('repositories')
-    if not isinstance(repositories, dict) or not repositories:
-        raise ValueError('Configure at least one repository before starting MCP')
+def list_history(jobs, runs, job_status):
+    history = []
+    linked_reports = set()
+    for folder in jobs.iterdir():
+        try:
+            open_job(jobs, folder.name)
+            path = folder / 'task.json'
+            task = read_object(path)
+            state = job_status(folder)
+            if state.get('report_path'):
+                linked_reports.add(Path(state['report_path']).resolve())
+            history.append({
+                'task_id': folder.name,
+                'source': task.get('source', 'mcp'),
+                'automatic': bool(task.get('route')),
+                'report_path': state.get('report_path'),
+                'repo': task.get('repo', ''),
+                'goal': task.get('goal', ''),
+                'created_at': path.stat().st_mtime,
+                'state': state['state'],
+                'outcome': state.get('outcome'),
+                'phase': state.get('phase'),
+            })
+        except (OSError, ValueError, KeyError, ToolError):
+            continue
+    for path in runs.glob('orchestrator-*/report.json'):
+        if (not RUN_ID_PATTERN.fullmatch(path.parent.name)
+                or path.resolve() in linked_reports):
+            continue
+        try:
+            report = read_object(path)
+            history.append({
+                'task_id': path.parent.name,
+                'source': 'cli',
+                'automatic': bool(report.get('route')),
+                'report_path': str(path),
+                'repo': report.get('repo', ''),
+                'goal': report.get('goal', ''),
+                'created_at': path.stat().st_mtime,
+                'state': 'finished',
+                'outcome': report['status'],
+            })
+        except (OSError, ValueError, KeyError):
+            continue
+    return sorted(history, key=lambda item: (item['created_at'],
+                                            item['task_id']), reverse=True)
+
+
+class Assessment(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    task_type: str
+    complexity: Literal['small', 'medium', 'large', 'auto']
+    risk: Literal['low', 'medium', 'high']
+    has_tests: bool
+    requires_investigation: bool
+
+
+SIMPLE_TASKS = {'unit_test', 'crud', 'null_handling', 'sql', 'small_fix'}
+MEDIUM_TASKS = {'refactor', 'traceback_fix', 'integration'}
+SENSITIVE_PATH = re.compile(
+    r'(^|[/_.-])(auth|authorization|permissions?|secrets?|credentials?|'
+    r'passwords?|tokens?|id_rsa|id_ed25519|prod|production)([/_.-]|$)'
+    r'|\.(pem|key|p12|pfx|kdbx)$', re.I,
+)
+
+
+def tier_model(settings, tier):
+    for model in configured_models(settings):
+        if re.fullmatch(
+            rf'proxyapi/deepseek/deepseek-(?:v[0-9.]+-)?{tier}(?:-\d+)?',
+            model, re.I,
+        ):
+            return model
+    return None
+
+
+def assess_route(settings, repo, assessment, files, checks, files_count=None,
+                 config_path=None):
+    def local(reason):
+        return {'delegate': False, 'model': None, 'reason': reason,
+                'max_attempts': 0}
+
+    entry = configured_repositories(settings).get(repo)
+    if not entry:
+        return local('Репозиторий не зарегистрирован.')
+    rules = automation(settings, entry)
+    if not automation(settings)['enabled'] or not rules['enabled']:
+        return local('Автоматическое делегирование выключено.')
+    if (entry.get('isolation') or {}).get('backend') != 'docker':
+        return local('Для автоматического делегирования нужен Docker.')
+    if assessment.requires_investigation:
+        return local('Сначала нужно исследовать причину проблемы.')
+    if assessment.risk == 'high' or assessment.complexity == 'large':
+        return local('Высокий риск или сложность требуют участия Codex.')
+    kind = assessment.task_type
+    if kind not in SIMPLE_TASKS | MEDIUM_TASKS:
+        return local('Этот тип задачи остаётся у Codex.')
+    available = entry.get('container_checks', {})
+    selected = list(available) if checks is None else checks
+    if not assessment.has_tests or not selected or any(
+        not available.get(name) for name in selected
+    ):
+        return local('Нет подходящих зарегистрированных проверок.')
+    allowed = entry.get('worker_files') or []
+    scope = allowed if files is None else files
+    if not scope or set(scope) - set(allowed):
+        return local('Нужны явно разрешённые файлы репозитория.')
+    if any(not safe_worker_path(f) or SENSITIVE_PATH.search(f) for f in scope):
+        return local('Выбран чувствительный или недопустимый путь.')
+    count = len(set(scope))
+    if files_count is not None:
+        if files_count < 1 or files_count > count:
+            return local('Количество файлов выходит за разрешённые границы.')
+        if files is not None and files_count != count:
+            return local('Количество файлов расходится со списком.')
+        count = files_count
+    if count > rules['medium_files']:
+        return local('Превышено ограничение на число файлов.')
+    medium = (
+        kind in MEDIUM_TASKS or assessment.complexity == 'medium'
+        or assessment.risk == 'medium' or count > rules['simple_files']
+    )
+    tier = rules['medium' if medium else 'simple']
+    if tier == 'codex':
+        return local('По настройкам задачу выполняет Codex.')
+    model = tier_model(settings, tier)
+    if not model:
+        return local(f'Модель {tier.title()} отсутствует в настройках.')
+    if config_path:
+        ledger = config_path.with_suffix('.budget.json')
+        records = read_object(ledger) if ledger.exists() else {}
+        if not budget_available(records, settings, repo):
+            return local('Бюджет исчерпан или зарезервирован.')
+    retry = None
+    if rules['escalate'] and tier == 'flash' and rules['attempts'] > 1:
+        retry = tier_model(settings, 'pro')
+    return {
+        'delegate': True, 'model': model, 'max_attempts': rules['attempts'],
+        'retry_model': retry,
+        'reason': (
+            f'{tier.title()} · {kind}, файлов {count}, '
+            f'сложность {assessment.complexity}, '
+            f'риск {assessment.risk}, проверок {len(selected)}'
+        ),
+        'routing': assessment.model_dump(),
+    }
+
+
+def create_server(config, jobs, *, allow_file_selection=False):
+    settings = read_object(config)
+    configured_repositories(settings)
+    configured_models(settings)
     jobs.mkdir(parents=True, exist_ok=True)
     mcp = FastMCP(
         'Python Orchestrator',
         instructions=(
             'Delegate scoped local coding changes. Use list_repositories to '
-            'find allowed repository and check names, then submit_task. '
+            'find allowed repositories. Read get_settings for allowed files, '
+            'checks and model defaults. For discovery use analyze_task. '
+            'For automatic delegation first use '
+            'route_task. Only submit when delegate is true, passing the same '
+            'files and checks plus returned routing and model. Use '
+            'prepare_task to validate a draft without running it. '
             'Poll get_task_status with the returned ID. When finished, read '
-            'get_task_result and get_task_diff, then review the changes.'
+            'get_task_result(compact=true) and every get_task_diff page. '
+            'Request full results for diagnostics. get_relevant_diff is '
+            'only a preview. For authorized '
+            'edits use review_task, review the entire patch and criteria, '
+            'then apply_task with the reviewed digest and verify locally. '
+            'Never apply review-only tasks. Never retry or clean up silently.'
         ),
     )
     active = {}
+
+    def runs_dir():
+        settings = read_object(config)
+        return config_path(settings.get('runs_dir', '.orchestrator/runs'),
+                           config.parent, 'runs_dir')
 
     def job_status(folder):
         state = read_object(folder / 'status.json')
@@ -84,31 +317,210 @@ def create_server(config, jobs):
                     'error': f'Worker exited early ({process.returncode})',
                 }
                 write_json(folder / 'status.json', state)
+        if (state['state'] in ('queued', 'running')
+                and (folder / 'cancel.requested').is_file()):
+            state['cancel_requested'] = True
         return state
+
+    def task_status(task_id):
+        if RUN_ID_PATTERN.fullmatch(task_id):
+            path = runs_dir() / task_id / 'report.json'
+            if not path.is_file():
+                raise ToolError('Unknown task ID')
+            report = read_object(path)
+            return {
+                'state': 'finished', 'outcome': report['status'],
+                'report_path': str(path),
+            }
+        return job_status(open_job(jobs, task_id))
 
     @mcp.tool
     def list_repositories() -> dict:
         """List repository aliases and check names available for delegation."""
+        repositories = configured_repositories(read_object(config))
         return {
-            name: sorted(settings.get('checks', {}))
+            name: sorted(settings.get(check_field(settings), {}))
             for name, settings in repositories.items()
         }
 
     @mcp.tool
+    def get_settings() -> dict:
+        """Return model and repository defaults without credentials."""
+        settings = read_object(config)
+        models = configured_models(settings)
+        repositories = {}
+        for alias, entry in configured_repositories(settings).items():
+            isolated = entry.get('isolation') is not None
+            repositories[alias] = {
+                'automation': automation(settings, entry),
+                'path': str(config_path(entry['path'], config.parent, alias)),
+                'checks': list(entry.get(check_field(entry), {})),
+                'files': entry.get('worker_files'),
+                'isolation': 'docker' if isolated else 'host',
+                'models': [model for model in models
+                           if not isolated or model.startswith('proxyapi/')],
+            }
+        return {
+            'default_model': models[0], 'models': models,
+            'automation': automation(settings),
+            'baseline': settings.get('mcp_baseline', False),
+            'repositories': repositories,
+        }
+
+    def scope(repo, base_ref, files):
+        settings = read_object(config)
+        entry = configured_repositories(settings).get(repo)
+        if not entry:
+            raise ToolError('Unknown repository')
+        path = config_path(entry['path'], config.parent, repo)
+        base, tracked = repository_files(path, base_ref)
+        allowed = set(entry.get('worker_files') or []) & set(tracked)
+        paths = {p for p in allowed if not SENSITIVE_PATH.search(p)}
+        if set(files) - paths:
+            raise ToolError('Unavailable, sensitive or unauthorized files')
+        return settings, entry, path, base, paths
+
+    @mcp.tool
+    def analyze_task(repo: str, goal: str, files: list[str] | None = None,
+                     base_ref: str = 'HEAD', limit: int = 10) -> dict:
+        """Local suggestions within the allowlist. Files are optional seeds."""
+        if not 1 <= limit <= 20:
+            raise ToolError('Use limit between 1 and 20')
+        required_text(goal, 'goal')
+        seeds = set(files or [])
+        _, entry, path, base, paths = scope(repo, base_ref, seeds)
+        return {
+            'repo': repo, 'base_ref': base,
+            'checks': list(entry.get(check_field(entry), {})),
+            **discover(path, base, paths, goal, seeds, limit),
+        }
+
+    @mcp.tool
+    def prepare_task(repo: str, goal: str, acceptance: list[str],
+                     files: list[str], checks: list[str], routing: Assessment,
+                     base_ref: str = 'HEAD', baseline: bool = True) -> dict:
+        """Return validated submit_task arguments. No job or provider call."""
+        goal = required_text(goal, 'goal')
+        criteria = list(dict.fromkeys(strings(acceptance, 'acceptance')))
+        files = list(dict.fromkeys(strings(files, 'files')))
+        checks = list(dict.fromkeys(strings(checks, 'checks')))
+        settings, _, path, base, _ = scope(repo, base_ref, files)
+        decision = assess_route(settings, repo, routing, files, checks,
+                                config_path=config)
+        if not decision['delegate']:
+            return decision
+        env = run_environment()
+        if base != resolve_base(path, 'HEAD', env):
+            return {'delegate': False, 'reason': 'HEAD differs from base'}
+        dirty = git(path, '--no-optional-locks', '--literal-pathspecs',
+                    'status', '--porcelain', '--', *files, env=env)
+        if dirty:
+            return {'delegate': False, 'reason': 'Local changes in selection'}
+        return {
+            'delegate': True, 'reason': decision['reason'],
+            'submission': {
+                'repo': repo, 'goal': goal, 'acceptance': criteria,
+                'files': files, 'checks': checks, 'base_ref': base,
+                'baseline': baseline, 'model': decision['model'],
+                'routing': decision['routing'],
+            },
+        }
+
+    @mcp.tool
+    def route_task(repo: str, task_type: str,
+                   complexity: Literal['small', 'medium', 'large', 'auto'],
+                   risk: Literal['low', 'medium', 'high'], has_tests: bool,
+                   requires_investigation: bool,
+                   files: list[str] | None = None,
+                   checks: list[str] | None = None,
+                   files_count: int | None = None) -> dict:
+        """Local preview only. Use unit_test, crud, null_handling, sql,
+        small_fix, refactor, traceback_fix or integration. Other types stay
+        with Codex. Prefer exact files. Count alone is an estimate.
+        """
+        assessment = Assessment(
+            task_type=task_type, complexity=complexity, risk=risk,
+            has_tests=has_tests, requires_investigation=requires_investigation,
+        )
+        return assess_route(read_object(config), repo, assessment,
+                            files, checks, files_count, config)
+
     def submit_task(repo: str, goal: str, acceptance: list[str],
-                    checks: list[str], base_ref: str = 'HEAD') -> dict:
-        """Start a local job. Use a configured repository and named checks."""
-        settings = repositories.get(repo)
-        if settings is None:
+                    checks: list[str] | None = None, base_ref: str = 'HEAD',
+                    model: str | None = None,
+                    source: Literal['mcp', 'gui'] = 'mcp',
+                    baseline: bool | None = None,
+                    files: list[str] | None = None,
+                    routing: Assessment | None = None) -> dict:
+        """Use saved settings. Files may narrow the configured file list."""
+        settings = read_object(config)
+        models = configured_models(settings)
+        repository = configured_repositories(settings).get(repo)
+        if repository is None:
             raise ToolError('Unknown repository alias. Use list_repositories.')
-        if not checks or set(checks) - settings.get('checks', {}).keys():
+        decision = None
+        if routing is not None:
+            if not files or not checks:
+                raise ToolError('Automatic tasks require files and checks.')
+            decision = assess_route(settings, repo, routing, files, checks,
+                                    config_path=config)
+            if not decision['delegate']:
+                raise ToolError(decision['reason'])
+            if model is not None and model != decision['model']:
+                raise ToolError('Model selection changed. Call route_task.')
+            model = decision['model']
+            if baseline is None:
+                baseline = True
+        field = check_field(repository)
+        registered_checks = repository.get(field, {})
+        if checks is None:
+            checks = list(registered_checks)
+        if baseline is None:
+            baseline = settings.get('mcp_baseline', False)
+        if not checks or set(checks) - registered_checks.keys():
             raise ToolError('Select checks configured for this repository.')
+        if model is not None and model not in models:
+            raise ToolError('Select a model configured for this orchestrator.')
+        worker_files = repository.get('worker_files')
+        selected_model = model or models[0]
+        if repository.get('isolation') is not None:
+            if not selected_model.startswith('proxyapi/'):
+                raise ToolError('Docker requires a ProxyAPI model.')
+            if not (worker_files or files):
+                raise ToolError('Set allowed files in the local GUI.')
+        if files is not None:
+            if not allow_file_selection and (
+                not worker_files or set(files) - set(worker_files)
+            ):
+                raise ToolError('Choose files allowed in the local GUI.')
+            if not files:
+                raise ToolError('Select at least one file.')
+            repo_path = config_path(
+                repository['path'], config.parent, 'repository path',
+            )
+            try:
+                base_ref, available = repository_files(repo_path, base_ref)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise ToolError(str(error)) from error
+            if set(files) - set(available):
+                raise ToolError('Some files are unavailable at this Git ref.')
+            worker_files = list(dict.fromkeys(files))
         task_id = uuid4().hex
         folder = jobs / task_id
         folder.mkdir()
         write_json(folder / 'task.json', {
             'repo': repo, 'base_ref': base_ref, 'goal': goal,
             'acceptance': acceptance, 'checks': checks,
+            'model': selected_model,
+            'source': source,
+            'baseline': baseline,
+            'route': decision,
+        })
+        write_json(folder / 'repository.json', {
+            'path': repository['path'],
+            field: {name: registered_checks[name] for name in checks},
+            'worker_files': worker_files,
+            'isolation': repository.get('isolation'),
         })
         write_json(folder / 'status.json', {'state': 'queued'})
         options = {'start_new_session': True}
@@ -134,34 +546,230 @@ def create_server(config, jobs):
             return {'task_id': task_id, 'state': 'failed', 'error': str(error)}
         return {'task_id': task_id, 'state': 'queued'}
 
+    mcp.tool(submit_task)
+
+    def finished(task_id):
+        state = task_status(task_id)
+        if state['state'] != 'finished':
+            raise ToolError('Task is not finished')
+        path = Path(state['report_path']).resolve()
+        folder = path.parent
+        if (folder.parent != runs_dir().resolve()
+                or not RUN_ID_PATTERN.fullmatch(folder.name)
+                or path.name != 'report.json'):
+            raise ToolError('Unexpected report location')
+        report = read_object(path)
+        if report['id'] != folder.name:
+            raise ToolError('Report ID mismatch')
+        return folder, report
+
+    @mcp.tool
+    def review_task(task_id: str) -> dict:
+        """Check eligibility. Codex must still review every diff page."""
+        folder, report = finished(task_id)
+        with locked_config(folder / 'review.json'):
+            try:
+                details = review(config, folder, report)
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                return {'task_id': task_id, 'eligible': False,
+                        'reason': str(error)}
+            write_json(folder / 'preflight.json', details)
+            return {'task_id': task_id, 'eligible': True, **details}
+
+    @mcp.tool
+    def apply_task(task_id: str, patch_sha256: str, reviewed: bool) -> dict:
+        """Apply authorized edits after Codex review. No staging/commit."""
+        with locked_config(config):
+            folder, report = finished(task_id)
+            with locked_config(folder / 'review.json'):
+                receipt = folder / 'preflight.json'
+                if (not reviewed or not receipt.is_file()
+                        or patch_sha256 != report.get('patch_sha256')
+                        or read_object(receipt)['patch_sha256']
+                        != patch_sha256):
+                    raise ToolError('Review the exact patch first')
+                details = review(config, folder, report, apply=True)
+                write_json(folder / 'applied.json', details)
+                return {'task_id': task_id, 'applied': True, **details}
+
+    @mcp.tool
+    def reject_task(task_id: str, reason: str) -> dict:
+        """Block a patch with a local reason. No provider request."""
+        folder, report = finished(task_id)
+        if not reason.strip() or report['status'] != 'ready_for_review':
+            raise ToolError('Specify a reason for a ready patch')
+        with locked_config(folder / 'review.json'):
+            if (folder / 'applied.json').exists():
+                raise ToolError('Already applied')
+            write_json(folder / 'review.json',
+                       {'decision': 'rework', 'reason': reason.strip(),
+                        'source': 'codex'})
+            (folder / 'preflight.json').unlink(missing_ok=True)
+        return {'task_id': task_id, 'decision': 'rework'}
+
+    @mcp.tool
+    def retry_task(task_id: str, feedback: str) -> dict:
+        """New paid run from original base. Send only authorized feedback."""
+        folder, report = finished(task_id)
+        job = open_job(jobs, task_id)
+        task = read_object(job / 'task.json')
+        saved = read_object(job / 'repository.json')
+        repo, entry = target(config, report)
+        files = saved.get('worker_files')
+        field = check_field(entry)
+        if (not feedback.strip() or not files
+                or (folder / 'applied.json').exists()
+                or report['status'] == 'cancelled'
+                or task['repo'] != report['repo']
+                or saved.get('isolation') != entry.get('isolation')
+                or any(saved.get(field, {}).get(k) != entry[field].get(k)
+                       for k in task['checks'])
+                or set(files) - set(entry.get('worker_files') or [])
+                or repository_files(repo, 'HEAD')[0] != report['base_commit']):
+            raise ToolError('Cannot retry with this scope or base')
+        route = task.get('route')
+        result = submit_task(
+            task['repo'], task['goal'] + '\n\nReview feedback: ' + feedback,
+            task['acceptance'], task['checks'], report['base_commit'],
+            task['model'], baseline=task['baseline'], files=files,
+            routing=Assessment(**route['routing']) if route else None,
+        )
+        return dict(result, retry_of=task_id)
+
+    @mcp.tool
+    def cleanup_task(task_id: str, confirm: bool) -> dict:
+        """Explicitly remove only an unchanged archived task worktree."""
+        if not confirm:
+            raise ToolError('Confirm cleanup first')
+        with locked_config(config):
+            folder, report = finished(task_id)
+            cleanup(config, folder, report)
+            write_json(folder / 'cleaned.json', {'cleaned': True})
+        return {'task_id': task_id, 'cleaned': True}
+
+    @mcp.tool
+    def get_statistics(repo: str | None = None, days: int | None = None,
+                       automatic_only: bool = False) -> dict:
+        """Local run costs, checks, review decisions and paired Codex savings.
+
+        Days is a rolling window. Only linked paired trials measure savings.
+        """
+        if days is not None and days < 1:
+            raise ToolError('days must be positive')
+        history = list_history(jobs, runs_dir(), job_status)
+        return statistics(history, config, repo, days, automatic_only)
+
+    @mcp.tool
+    def record_review(task_id: str,
+                      decision: Literal['accepted', 'rework', 'pending']):
+        """Record an explicit user decision only. Does not apply or rerun."""
+        state = task_status(task_id)
+        if state.get('outcome') != 'ready_for_review':
+            raise ToolError('Only verified patches can be reviewed.')
+        folder = Path(state['report_path']).resolve().parent
+        if folder.parent != runs_dir().resolve():
+            raise ToolError('Review outside configured runs directory')
+        path = folder / 'review.json'
+        with locked_config(path):
+            write_json(path, {'decision': decision})
+            (folder / 'preflight.json').unlink(missing_ok=True)
+        return {'task_id': task_id, 'decision': decision}
+
+    @mcp.tool
+    def list_tasks(offset: int = 0, limit: int = 50) -> dict:
+        """List saved GUI, MCP and CLI tasks, newest first."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ToolError('Use offset >= 0 and a limit between 1 and 100')
+        history = list_history(jobs, runs_dir(), job_status)
+        end = offset + limit
+        for item in history[offset:end]:
+            item.pop('report_path', None)
+        return {
+            'tasks': history[offset:end],
+            'next_offset': end if end < len(history) else None,
+        }
+
     @mcp.tool
     def get_task_status(task_id: str) -> dict:
         """Read job state. A finished job also includes its outcome."""
-        folder = open_job(jobs, task_id)
-        state = job_status(folder)
-        return {'task_id': task_id, **state}
+        return {'task_id': task_id, **task_status(task_id)}
 
     @mcp.tool
-    def get_task_result(task_id: str) -> dict:
-        """Read the final report and a short tail from each test run."""
+    def cancel_task(task_id: str) -> dict:
+        """Stop an active job and keep its worktree, partial diff and logs."""
         folder = open_job(jobs, task_id)
         state = job_status(folder)
+        if (state['state'] in ('queued', 'running')
+                and state.get('phase') != 'saving'):
+            (folder / 'cancel.requested').touch(exist_ok=True)
+            return {'task_id': task_id, **state, 'cancel_requested': True}
+        return {'task_id': task_id, **state}
+
+    def result_for(task_id, compact):
+        state = task_status(task_id)
         if state['state'] != 'finished':
+            if compact:
+                state = {k: state[k] for k in ('state', 'phase',
+                                               'cancel_requested')
+                         if k in state}
             return {'task_id': task_id, **state}
         path = Path(state['report_path'])
         report = read_object(path)
-        for attempt in report['attempts']:
-            for check in attempt['checks']:
+        report['review'] = review_state(path.parent)
+        report['applied'] = (path.parent / 'applied.json').exists()
+        report['cleaned'] = (path.parent / 'cleaned.json').exists()
+        if report['review'] == 'rework':
+            report['review_reason'] = read_object(
+                path.parent / 'review.json',
+            ).get('reason')
+        if report.get('model', '').startswith('proxyapi/'):
+            cost, incomplete = proxy_cost(path.parent, report)
+            if cost is not None:
+                report.update(cost_rub=cost, cost_incomplete=incomplete)
+            else:
+                report.pop('cost_rub', None)
+        if compact:
+            return {'task_id': task_id, 'report': summary(report)}
+        runs = [report.get('baseline') or {}, *report['attempts']]
+        for attempt in runs:
+            for check in attempt.get('checks', []):
                 log = path.parent / check['log']
                 if log.is_file():
                     check['output_tail'] = tail(log, LOG_LIMIT)
         return {'task_id': task_id, 'report_path': str(path), 'report': report}
 
     @mcp.tool
+    def get_task_result(task_id: str, compact: bool = False) -> dict:
+        """Use compact for status and checks. Default includes log tails."""
+        return result_for(task_id, compact)
+
+    @mcp.tool
+    def get_task_summary(task_id: str) -> dict:
+        """Compact status, attempts, checks and cost without log tails."""
+        return result_for(task_id, True)
+
+    @mcp.tool
+    def get_relevant_diff(task_id: str, file: str, hunk: int | None = None,
+                          offset: int = 0) -> dict:
+        """Preview file or 1-based hunk. Full review needs get_task_diff."""
+        folder, report = finished(task_id)
+        if not safe_worker_path(file) or file not in (
+            report.get('worker_files') or []
+        ):
+            raise ToolError('File outside task scope')
+        path = folder / 'changes.patch'
+        if str(path) != report.get('patch') or path.resolve() != path:
+            raise ToolError('Missing or invalid patch')
+        data = path.read_bytes()
+        if (report.get('patch_sha256')
+                and sha256(data).hexdigest() != report['patch_sha256']):
+            raise ToolError('Patch checksum mismatch')
+        return {'task_id': task_id, **relevant(data, file, hunk, offset)}
+
+    @mcp.tool
     def get_task_diff(task_id: str, offset: int = 0) -> dict:
         """Read a page of the final diff. Use next_offset for the next page."""
-        folder = open_job(jobs, task_id)
-        state = job_status(folder)
+        state = task_status(task_id)
         if state['state'] != 'finished':
             return {'task_id': task_id, **state}
         if offset < 0:
@@ -171,6 +779,12 @@ def create_server(config, jobs):
             return {'task_id': task_id, 'patch_path': None, 'diff': None}
         path = Path(report['patch'])
         with path.open('rb') as stream:
+            if report.get('patch_sha256'):
+                digest = sha256()
+                for block in iter(lambda: stream.read(65536), b''):
+                    digest.update(block)
+                if digest.hexdigest() != report['patch_sha256']:
+                    raise ToolError('Patch checksum mismatch')
             stream.seek(offset)
             data = stream.read(DIFF_PAGE_SIZE)
             more = bool(stream.read(1))
@@ -180,6 +794,7 @@ def create_server(config, jobs):
         next_offset = offset + len(data) - len(pending) if more else None
         return {
             'task_id': task_id, 'patch_path': str(path),
+            'patch_sha256': report.get('patch_sha256'),
             'offset': offset, 'next_offset': next_offset,
             'diff': diff,
         }
@@ -187,19 +802,58 @@ def create_server(config, jobs):
     return mcp
 
 
+def manage_proxyapi_key(action):
+    vault = proxyapi_keyring()
+    if action == 'save':
+        if not sys.stdin.isatty():
+            raise ValueError('Open an interactive terminal to enter the key')
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', GetPassWarning)
+            key = getpass('ProxyAPI API key: ').strip()
+        if not key:
+            raise ValueError('The API key is empty')
+        vault.set_password(PROXYAPI_SERVICE, PROXYAPI_KEY, key)
+        print('ProxyAPI key saved in Windows Credential Manager.')
+        return 0
+    exists = bool(vault.get_password(PROXYAPI_SERVICE, PROXYAPI_KEY))
+    if action == 'delete' and exists:
+        vault.delete_password(PROXYAPI_SERVICE, PROXYAPI_KEY)
+        print('ProxyAPI key deleted from Windows Credential Manager.')
+        return 0
+    print('ProxyAPI key is saved.' if exists else 'No ProxyAPI key is saved.')
+    return 0 if exists or action == 'delete' else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='orchestrator-mcp')
-    parser.add_argument('--config', required=True, type=Path)
+    parser.add_argument('--config', type=Path)
     parser.add_argument('--jobs-dir', type=Path)
+    parser.add_argument('--allow-file-selection', action='store_true',
+                        help=argparse.SUPPRESS)
+    parser.add_argument(
+        '--proxyapi-key', choices=('save', 'status', 'delete'),
+        help='Manage the ProxyAPI key in Windows Credential Manager',
+    )
     parser.add_argument('--run-job', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.proxyapi_key:
+        try:
+            return manage_proxyapi_key(args.proxyapi_key)
+        except (ValueError, EOFError, GetPassWarning) as error:
+            parser.exit(2, f'orchestrator-mcp: {error}\n')
+    if args.config is None:
+        parser.error('--config is required to start MCP')
     config = args.config.resolve()
     if args.run_job:
         run_job(args.run_job.resolve(), config)
         return
     jobs = args.jobs_dir or config.parent / '.orchestrator/mcp-jobs'
-    create_server(config, jobs.resolve()).run(transport='stdio')
+    create_server(
+        config, jobs.resolve(), allow_file_selection=args.allow_file_selection,
+    ).run(
+        transport='stdio', show_banner=False,
+    )
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

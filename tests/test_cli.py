@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 import unittest
 
+from orchestrator import run_task
+
 
 CLI = Path(__file__).resolve().parents[1] / 'orchestrator.py'
 WORKER = '''import json
@@ -93,6 +95,25 @@ class OrchestratorTest(unittest.TestCase):
         return subprocess.check_output(
             ['git', '-C', str(directory), *args], stderr=subprocess.PIPE,
         )
+
+    def test_legacy_mcp_job_cannot_fall_back_to_host_execution(self):
+        repository = {
+            'path': self.repo.name,
+            'checks': {'unit': [sys.executable, '-c', CHECK]},
+            'worker_files': ['tracked.txt'],
+        }
+        config = self.root / 'orchestrator.json'
+        config.write_text(json.dumps({
+            'repositories': {'fixture': dict(
+                repository, isolation={'backend': 'docker'},
+                container_checks={},
+            )},
+        }), encoding='utf-8')
+        task = self.root / 'task.json'
+        task.write_text(json.dumps(self.task), encoding='utf-8')
+
+        with self.assertRaisesRegex(ValueError, 'Every check.*registered'):
+            run_task(task, config, repository=repository)
 
     def run_cli(self, mode, check=None):
         config = {
@@ -187,6 +208,25 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(report['status'], 'check_error')
         self.assertEqual(len(report['attempts']), 1)
+
+    def test_baseline_failure_stops_before_opening_the_worker(self):
+        self.task['baseline'] = True
+        command = [
+            sys.executable, '-c',
+            'from pathlib import Path; '
+            'assert Path("tracked.txt").read_text() == "fixed", '
+            '"baseline deliberately fails"',
+        ]
+        result, report = self.run_cli('error', command)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report['status'], 'baseline_failed')
+        self.assertEqual(report['baseline']['checks'][0]['exit_code'], 1)
+        self.assertEqual(report['attempts'], [])
+        self.assertIsNone(report['patch'])
+        self.assertIsNone(report['worktree'])
+        self.assertFalse(list(self.root.glob('runs/*/worker-1.jsonl')))
+        worktrees = self.git(self.repo, 'worktree', 'list', '--porcelain')
+        self.assertEqual(worktrees.count(b'worktree '), 1)
 
     def test_unknown_check_is_rejected_before_worktree_creation(self):
         self.task['checks'] = ['arbitrary-command']

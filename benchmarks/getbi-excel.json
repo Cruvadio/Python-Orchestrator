@@ -1,0 +1,32 @@
+[
+  {
+    "id": "trim-headers",
+    "test": "test_strips_whitespace_from_column_labels",
+    "goal": "Add a regression test that surrounding whitespace is stripped from two nonempty header labels while data values stay unchanged. Use headers ' Name ' and ' Count ', with one data row ['Alice', 2]. Assert the two normalized labels and typed row."
+  },
+  {
+    "id": "mixed-numeric",
+    "test": "test_mixed_integers_and_decimals_infer_numeric",
+    "goal": "Add a regression test that a numeric column containing both 12 and 2.5 infers NUMERIC. Assert that the typed values are Decimal values equal to 12 and 2.5. Import Decimal inside the new test function if needed."
+  },
+  {
+    "id": "mixed-text",
+    "test": "test_mixed_integers_and_text_infer_text",
+    "goal": "Add a regression test that a column containing 7 and 'unknown' infers TEXT and produces typed strings '7' and 'unknown' in the original order."
+  },
+  {
+    "id": "blank-row",
+    "test": "test_blank_data_rows_are_skipped_consistently",
+    "goal": "Add a regression test for one fully blank row between two nonblank data rows. Assert that analyze counts only the two populated rows, and typed_rows yields both in order with their values intact."
+  },
+  {
+    "id": "sheet-choice",
+    "test": "test_explicit_visible_sheet_selection",
+    "goal": "Add a regression test using two visible sheets in a synthetic XLSX. The first has a different valid header and value. Select the second by name with analyze, then assert the returned sheet, labels and typed value come from the second sheet alone."
+  },
+  {
+    "id": "boolean-integer",
+    "test": "test_mixed_booleans_and_integers_infer_text",
+    "goal": "Add a regression test that a column containing True and 2 infers TEXT and that typed_rows yields the strings 'True' and '2', in order."
+  }
+]

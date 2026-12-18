@@ -1,8 +1,12 @@
 import argparse
-from contextlib import ExitStack
+from hashlib import sha256
+from datetime import date
+from decimal import Decimal
+import math
+from contextlib import ExitStack, contextmanager
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import signal
 import subprocess
@@ -11,8 +15,115 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
+from orchestrator_isolation import DockerIsolation
+
 
 MODEL = 'deepseek/deepseek-flash'
+PROXYAPI_KEY = 'PROXYAPI_API_KEY'
+PROXYAPI_SERVICE = 'Python Task Orchestrator / ProxyAPI'
+PROVIDERS = {
+    'proxyapi': (PROXYAPI_KEY, PROXYAPI_SERVICE),
+    'deepseek': ('DEEPSEEK_API_KEY', 'Python Task Orchestrator / DeepSeek'),
+}
+AUTOMATION = {
+    'enabled': True, 'simple': 'flash', 'medium': 'pro',
+    'simple_files': 3, 'medium_files': 10, 'attempts': 2,
+    'escalate': True, 'monthly_usd': 15, 'task_usd': 0.5,
+    'rub_per_usd': 100,
+}
+
+
+def automation(config, entry=None):
+    rules = dict(AUTOMATION)
+    for source in (config, entry or {}):
+        changes = source.get('automation', {})
+        if not isinstance(changes, dict) or changes.keys() - rules.keys():
+            raise ValueError('Некорректные настройки автоматизации.')
+        if source is not config and 'rub_per_usd' in changes:
+            raise ValueError('Курс задаётся в общих настройках.')
+        rules.update(changes)
+    for key in ('enabled', 'escalate'):
+        if type(rules[key]) is not bool:
+            raise ValueError('Ожидался переключатель автоматизации.')
+    for key in ('simple_files', 'medium_files', 'attempts'):
+        if type(rules[key]) is not int:
+            raise ValueError('Число файлов и попыток должно быть целым.')
+    if not 1 <= rules['simple_files'] <= rules['medium_files'] <= 100:
+        raise ValueError('Нужно от 1 до 100 файлов в порядке возрастания.')
+    if not 1 <= rules['attempts'] <= 3:
+        raise ValueError('Допустимо от одной до трёх попыток.')
+    for key in ('monthly_usd', 'task_usd', 'rub_per_usd'):
+        value = rules[key]
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or value <= 0):
+            raise ValueError('Бюджет и курс должны быть больше нуля.')
+    for key in ('simple', 'medium'):
+        if rules[key] not in ('flash', 'pro', 'codex'):
+            raise ValueError('Выбери Flash, Pro или Codex.')
+    return rules
+
+
+def save_automation(path, alias, expected, changes):
+    with locked_config(path):
+        config = read_object(path)
+        repos = configured_repositories(config)
+        target = config if alias is None else repos.get(alias)
+        if target is None or target.get('automation', {}) != expected:
+            raise ValueError('Настройки изменились. Обнови форму.')
+        if changes:
+            target['automation'] = changes
+        else:
+            target.pop('automation', None)
+        automation(config)
+        for entry in repos.values():
+            automation(config, entry)
+        write_repository_config(path, config, repos)
+
+
+def budget_available(ledger, config, alias):
+    common = automation(config)
+    rules = automation(config, configured_repositories(config)[alias])
+    rate = Decimal(str(common['rub_per_usd']))
+    month = date.today().isoformat()[:7]
+    total = Decimal(0)
+    subtotal = Decimal(0)
+    for item in ledger.values():
+        if item['month'] != month:
+            continue
+        amount = Decimal(item['rub'])
+        total += amount
+        if item['repo'] == alias:
+            subtotal += amount
+    available = min(
+        Decimal(str(common['monthly_usd'])) * rate - total,
+        Decimal(str(rules['monthly_usd'])) * rate - subtotal,
+        Decimal(str(rules['task_usd'])) * rate,
+        Decimal(str(common['task_usd'])) * rate,
+    )
+    return max(Decimal(0), available)
+
+
+def update_budget(path, alias, run_id, *, spent=None):
+    ledger_path = path.with_suffix('.budget.json')
+    with locked_config(path):
+        ledger = read_object(ledger_path) if ledger_path.exists() else {}
+        if spent is None:
+            config = read_object(path)
+            amount = budget_available(ledger, config, alias)
+            if not amount:
+                raise ValueError('Бюджет автоматизации исчерпан.')
+            ledger[run_id] = {
+                'month': date.today().isoformat()[:7], 'repo': alias,
+                'rub': str(amount), 'reserved': True,
+            }
+        else:
+            amount = spent
+            ledger[run_id].update(rub=str(spent), reserved=False)
+        with TemporaryDirectory(dir=path.parent) as temp:
+            pending = Path(temp) / ledger_path.name
+            pending.write_text(json.dumps(ledger), encoding='utf-8')
+            pending.replace(ledger_path)
+    return amount
 RETRY_OUTPUT_LIMIT = 4_000
 RUN_ENV = {
     'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'SYSTEMDRIVE',
@@ -56,6 +167,32 @@ def strings(value, label):
     return [required_text(item, label) for item in value]
 
 
+def configured_models(config):
+    default = required_text(config.get('model', MODEL), 'model')
+    additional = config.get('additional_models', [])
+    if not isinstance(additional, list):
+        raise ValueError('additional_models must be an array')
+    models = [required_text(item, 'additional_models') for item in additional]
+    return list(dict.fromkeys([default, *models]))
+
+
+def configured_repositories(config):
+    repositories = config.get('repositories', {})
+    if not isinstance(repositories, dict):
+        raise ValueError('repositories must be an object')
+    return repositories
+
+
+def check_field(repository):
+    return 'container_checks' if repository.get('isolation') else 'checks'
+
+
+def check_digest(repository, names):
+    commands = repository[check_field(repository)]
+    data = [repository.get('isolation'), [commands[name] for name in names]]
+    return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
 def timeout(config, key, default):
     value = config.get(key, default)
     if type(value) is not int or value < 1:
@@ -73,8 +210,121 @@ def run_environment():
             if key.upper() in RUN_ENV}
 
 
+def proxyapi_keyring():
+    if os.name != 'nt':
+        raise ValueError('ProxyAPI credential storage requires Windows')
+    try:
+        from keyring.backends.Windows import WinVaultKeyring
+    except ImportError as error:
+        message = 'Install the mcp extra for credential storage'
+        raise ValueError(message) from error
+    vault = WinVaultKeyring()
+    vault.persist = 'local machine'
+    return vault
+
+
+def provider_environment(names):
+    env = {name: os.environ[name] for name in names if os.environ.get(name)}
+    if PROXYAPI_KEY not in names or PROXYAPI_KEY in env or os.name != 'nt':
+        return env
+    try:
+        vault = proxyapi_keyring()
+    except ValueError:
+        return env
+    key = vault.get_password(PROXYAPI_SERVICE, PROXYAPI_KEY)
+    if key:
+        env[PROXYAPI_KEY] = key
+    return env
+
+
+def model_environment(config, model, names):
+    provider = model.partition('/')[0]
+    if provider not in PROVIDERS:
+        return provider_environment(names)
+    name, service = PROVIDERS[provider]
+    if name not in names:
+        return provider_environment(names)
+    if provider in config.get('vault_providers', []):
+        key = proxyapi_keyring().get_password(service, name)
+        if not key:
+            raise ValueError(f'No saved key for {provider}')
+        return {name: key}
+    return provider_environment([name])
+
+
+def save_models(path, expected, models, baseline, vault_provider=None):
+    models = list(dict.fromkeys(strings(models, 'models')))
+    with locked_config(path):
+        config = read_object(path)
+        if configured_models(config) != expected:
+            raise ValueError('Модели изменились. Открой настройки заново.')
+        names = config.get('provider_env_vars', ['DEEPSEEK_API_KEY'])
+        for model in models:
+            provider, _, identifier = model.partition('/')
+            if not identifier or any(char.isspace() for char in model):
+                raise ValueError('Укажи провайдера и ID модели без пробелов.')
+            if provider in PROVIDERS:
+                key, _ = PROVIDERS[provider]
+                if key not in names:
+                    names.append(key)
+        if vault_provider:
+            saved = config.setdefault('vault_providers', [])
+            if vault_provider not in saved:
+                saved.append(vault_provider)
+        config.update(model=models[0], additional_models=models[1:],
+                      provider_env_vars=names, mcp_baseline=baseline)
+        write_repository_config(path, config, configured_repositories(config))
+
+
+def save_worker_files(path, alias, expected, files):
+    with locked_config(path):
+        config = read_object(path)
+        repositories = configured_repositories(config)
+        entry = existing_repository(repositories, alias, expected)
+        entry['worker_files'] = list(dict.fromkeys(files))
+        worker_policy(entry)
+        write_repository_config(path, config, repositories)
+    return repositories
+
+
+def safe_worker_path(file):
+    path = PurePosixPath(file)
+    return (
+        path.as_posix() == file and not path.is_absolute() and bool(path.parts)
+        and not any(char in file for char in '*?\\:\r\n')
+        and not any(part.casefold() in ('..', '.git')
+                    or part.casefold().startswith('.env')
+                    for part in path.parts)
+    )
+
+
+def worker_policy(repository):
+    files = repository.get('worker_files')
+    if files is None:
+        return WORKER_POLICY
+    files = strings(files, 'worker_files')
+    for file in files:
+        if not safe_worker_path(file):
+            raise ValueError(f'Invalid path in worker_files: {file}')
+    policies = list(WORKER_POLICY['policies'])
+    policies.extend(
+        {'action': 'tool.use', 'resource': f'{tool}:*', 'effect': 'deny'}
+        for tool in ('read', 'edit', 'grep', 'glob')
+    )
+    policies.extend(
+        {'action': 'tool.use', 'resource': f'{tool}:{file}', 'effect': 'allow'}
+        for file in files for tool in ('read', 'edit')
+    )
+    return dict(WORKER_POLICY, policies=policies)
+
+
 def git(repo, *args, env=None):
     command = ['git', '-C', str(repo), *args]
+    if env is not None:
+        env = dict(env)
+        for key in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'):
+            if key in os.environ:
+                env[key] = os.environ[key]
     result = subprocess.run(
         command, env=env, capture_output=True, timeout=60, check=False,
         stdin=subprocess.DEVNULL,
@@ -83,6 +333,123 @@ def git(repo, *args, env=None):
         detail = result.stderr.decode('utf-8', errors='replace').strip()
         raise ValueError(f'git {args[0]} failed: {detail}')
     return result.stdout
+
+
+def resolve_base(repo, ref, env):
+    return git(repo, 'rev-parse', '--verify', '--end-of-options',
+               f'{ref}^{{commit}}', env=env).decode('ascii').strip()
+
+
+def repository_files(repo, ref):
+    env = run_environment()
+    base = resolve_base(repo, ref, env)
+    tree = git(repo, 'ls-tree', '-r', '-z', base, env=env)
+    files = []
+    for row in tree.split(b'\0'):
+        metadata, separator, raw_path = row.partition(b'\t')
+        if not separator or metadata.split(b' ', 1)[0] not in (
+            b'100644', b'100755',
+        ):
+            continue
+        try:
+            file = raw_path.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        suffix = PurePosixPath(file).suffix.lower()
+        if safe_worker_path(file) and suffix not in ('.key', '.pem', '.p12',
+                                                     '.pfx'):
+            files.append(file)
+    return base, files
+
+
+@contextmanager
+def locked_config(path):
+    with path.with_suffix(path.suffix + '.lock').open('a+b') as handle:
+        if os.name == 'nt':
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        # Closing the lock file releases the OS lock on both platforms.
+        yield
+
+
+def write_repository_config(config_path, config, repositories):
+    config['repositories'] = repositories
+    with TemporaryDirectory(dir=config_path.parent) as temp:
+        pending = Path(temp) / config_path.name
+        pending.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        pending.replace(config_path)
+
+
+def existing_repository(repositories, alias, expected):
+    if alias not in repositories:
+        raise ValueError(f'Записи «{alias}» больше нет в конфиге.')
+    current = repositories[alias]
+    if expected is not None and current != expected:
+        raise ValueError('Запись изменилась. Открой её заново.')
+    return current
+
+
+def register_repository(config_path, alias, directory, checks, *,
+                        original_alias=None, expected=None):
+    alias = required_text(alias.strip(), 'Имя репозитория')
+    path = Path(required_text(directory.strip(), 'Папка')).expanduser()
+    if not path.is_dir():
+        raise ValueError('Выбери существующую папку Git-репозитория.')
+    path = path.resolve()
+    env = run_environment()
+    try:
+        root = git(path, 'rev-parse', '--show-toplevel', env=env)
+    except ValueError as error:
+        message = 'В выбранной папке нет рабочего Git-репозитория.'
+        raise ValueError(message) from error
+    root = Path(root.decode('utf-8').strip()).resolve()
+    if path != root:
+        raise ValueError(f'Выбери корневую папку репозитория\n{root}')
+    try:
+        git(root, 'rev-parse', '--verify', 'HEAD^{commit}', env=env)
+    except ValueError as error:
+        message = 'В репозитории должен быть хотя бы один коммит.'
+        raise ValueError(message) from error
+    if not checks:
+        raise ValueError('Добавь хотя бы одну проверку.')
+    commands = {required_text(name, 'Проверка'): strings(command, name)
+                for name, command in checks.items()}
+    with locked_config(config_path):
+        config = read_object(config_path)
+        repositories = configured_repositories(config)
+        if alias in repositories and alias != original_alias:
+            raise ValueError(f'Имя «{alias}» уже занято.')
+        entry = {}
+        if original_alias is not None:
+            entry = existing_repository(
+                repositories, original_alias, expected,
+            )
+            if original_alias != alias:
+                del repositories[original_alias]
+        updated = dict(entry, path=str(root))
+        updated[check_field(entry)] = commands
+        repositories[alias] = updated
+        write_repository_config(config_path, config, repositories)
+    return alias, repositories
+
+
+def remove_repository(config_path, alias, *, expected=None):
+    with locked_config(config_path):
+        config = read_object(config_path)
+        repositories = configured_repositories(config)
+        existing_repository(repositories, alias, expected)
+        del repositories[alias]
+        write_repository_config(config_path, config, repositories)
+    return repositories
 
 
 def snapshot(worktree, base, run_dir, env):
@@ -101,7 +468,51 @@ def snapshot(worktree, base, run_dir, env):
     return patch, stat.decode('utf-8', errors='replace').strip()
 
 
-def stop_process(process):
+@contextmanager
+def windows_job(process):
+    if os.name != 'nt':
+        yield None
+        return
+    try:
+        import pywintypes
+        import win32api
+        import win32con
+        import win32job
+    except ImportError:
+        yield None
+        return
+    try:
+        job = win32job.CreateJobObject(None, '')
+    except pywintypes.error:
+        yield None
+        return
+    try:
+        try:
+            access = win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE
+            member = win32api.OpenProcess(access, False, process.pid)
+            try:
+                win32job.AssignProcessToJobObject(job, member)
+            finally:
+                member.Close()
+        except pywintypes.error:
+            yield None
+        else:
+            def terminate():
+                try:
+                    win32job.TerminateJobObject(job, 1)
+                    return True
+                except pywintypes.error:
+                    return False
+
+            yield terminate
+    finally:
+        job.Close()
+
+
+def stop_process(process, terminate_job=None):
+    if terminate_job is not None and terminate_job():
+        process.wait()
+        return
     if os.name == 'nt':
         taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows'))
         taskkill /= 'System32/taskkill.exe'
@@ -123,25 +534,39 @@ def stop_process(process):
     process.wait()
 
 
-def run_process(command, worktree, log, limit, env, error_log=None):
+def run_process(command, worktree, log, limit, env, error_log=None,
+                cancelled=None):
     try:
         with ExitStack() as stack:
             stdout = stack.enter_context(log.open('wb'))
             stderr = subprocess.STDOUT
             if error_log is not None:
                 stderr = stack.enter_context(error_log.open('wb'))
+            if cancelled and cancelled():
+                return 'cancelled', None
             process = subprocess.Popen(
                 command, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
                 stdout=stdout, stderr=stderr,
                 start_new_session=os.name != 'nt',
             )
+            terminate_job = stack.enter_context(windows_job(process))
             try:
-                returncode = process.wait(timeout=limit)
-            except subprocess.TimeoutExpired:
-                stop_process(process)
-                return 'timed_out', None
+                deadline = monotonic() + limit
+                while True:
+                    if cancelled and cancelled():
+                        stop_process(process, terminate_job)
+                        return 'cancelled', None
+                    remaining = max(0, deadline - monotonic())
+                    try:
+                        interval = min(remaining, 0.2) if cancelled else limit
+                        returncode = process.wait(timeout=interval)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if monotonic() >= deadline:
+                            stop_process(process, terminate_job)
+                            return 'timed_out', None
             except KeyboardInterrupt:
-                stop_process(process)
+                stop_process(process, terminate_job)
                 raise
     except OSError as error:
         with (error_log or log).open('a', encoding='utf-8') as stream:
@@ -171,23 +596,45 @@ def tail(path, limit):
         return stream.read(limit).decode('utf-8', errors='replace')
 
 
-def run_checks(checks, worktree, run_dir, number, limit, env):
+def run_checks(checks, worktree, run_dir, number, limit, env, cancelled=None,
+               isolation=None):
     results = []
     for index, (name, command) in enumerate(checks.items(), start=1):
         log = run_dir / f'check-{number}-{index}.log'
-        status, code = run_process(command, worktree, log, limit, env)
+        runner = isolation.run_check if isolation else run_process
+        status, code = runner(command, worktree, log, limit, env,
+                              cancelled=cancelled)
         results.append({
             'name': name, 'status': status, 'exit_code': code, 'log': log.name,
         })
+        if status == 'cancelled':
+            break
     return results
 
 
-def retry_prompt(prompt, results, run_dir):
+def run_baseline(repo, base, run_dir, checkout_parent, checks, limit, env,
+                 cancelled=None, isolation=None):
+    with TemporaryDirectory(prefix='baseline-', dir=checkout_parent) as temp:
+        root = Path(temp).resolve()
+        checkout = root / repo.name
+        git(repo, 'worktree', 'add', '--detach', str(checkout), base, env=env)
+        try:
+            return run_checks(
+                checks, checkout, run_dir, 'baseline', limit, env, cancelled,
+                isolation,
+            )
+        finally:
+            if checkout.resolve() != checkout:
+                raise ValueError('Baseline checkout path has changed')
+            git(repo, 'worktree', 'remove', '--force', str(checkout), env=env)
+
+
+def retry_prompt(prompt, results, run_dir, *, include_output=True):
     failures = [result for result in results if result['status'] == 'failed']
     per_check = RETRY_OUTPUT_LIMIT // len(failures)
     output = '\n\n'.join(
         f'{result["name"]} (exit {result["exit_code"]})\n'
-        + tail(run_dir / result['log'], per_check)
+        + (tail(run_dir / result['log'], per_check) if include_output else '')
         for result in failures
     )
     return (
@@ -198,76 +645,177 @@ def retry_prompt(prompt, results, run_dir):
     )
 
 
+def task_charges(run_dir):
+    spent = Decimal(0)
+    pending = 0
+    stopped = False
+    for log in run_dir.glob('worker-*-proxyapi.jsonl'):
+        for line in log.read_text('utf-8').splitlines():
+            if line == 'REQUEST_STARTED':
+                pending += 1
+            elif line == 'BUDGET_STOP':
+                stopped = True
+            elif line.startswith('{'):
+                data = json.loads(line)
+                cost = data['usage'].get('cost_rub')
+                if type(cost) in (float, int) and math.isfinite(cost):
+                    if cost >= 0:
+                        spent += Decimal(str(cost))
+                        pending -= 1
+    return spent, pending != 0, stopped
+
+
 def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
-            env, provider_env):
+            env, provider_env, policy, control, isolation=None):
     worker_env = dict(
         env, OPENCODE_DISABLE_PROJECT_CONFIG='1',
         OPENCODE_DISABLE_CLAUDE_CODE='1',
-        OPENCODE_CONFIG_CONTENT=json.dumps(WORKER_POLICY),
+        OPENCODE_CONFIG_CONTENT=json.dumps(policy),
     )
     worker_env.update(provider_env)
-    for number in (1, 2):
+    route = report.get('route') or {}
+    attempts = route.get('max_attempts', 2)
+    for number in range(1, attempts + 1):
+        if control.cancelled():
+            return 'cancelled'
+        control.enter('worker' if number == 1 else 'retry')
+        if number == attempts and number > 1 and route.get('retry_model'):
+            model = route['retry_model']
         events = run_dir / f'worker-{number}.jsonl'
         errors = run_dir / f'worker-{number}.stderr.log'
         command = [
             *worker, 'run', '--standalone', '--format', 'json',
             '--model', model, '--', prompt,
         ]
-        status, code = run_process(
-            command, worktree, events, limits[0], worker_env, errors,
-        )
+        if isolation is None:
+            status, code = run_process(
+                command, worktree, events, limits[0], worker_env, errors,
+                cancelled=control.cancelled,
+            )
+        else:
+            status, code = isolation.run_worker(
+                worktree, report['worker_files'], prompt, model,
+                provider_env.get(PROXYAPI_KEY), policy, run_dir, events,
+                errors, limits[0], env, control.cancelled,
+            )
         if status == 'passed' and has_worker_error(events):
             status = 'event_error'
         attempt = {
-            'worker': status, 'exit_code': code,
+            'worker': status, 'exit_code': code, 'model': model,
             'events': events.name, 'stderr': errors.name, 'checks': [],
         }
+        if isolation:
+            attempt['proxyapi_usage'] = events.stem + '-proxyapi.jsonl'
         report['attempts'].append(attempt)
+        if status == 'cancelled' or control.cancelled():
+            return 'cancelled'
+        if route:
+            spent, unknown, stopped = task_charges(run_dir)
+            isolation.remaining = Decimal(report['reserved_rub']) - spent
+            if unknown:
+                return 'cost_unknown'
+            if stopped:
+                return 'budget_exhausted'
         if status != 'passed':
             return f'worker_{status}'
-        results = run_checks(checks, worktree, run_dir, number, limits[1], env)
+        control.enter('checks' if number == 1 else 'retry_checks')
+        results = run_checks(
+            checks, worktree, run_dir, number, limits[1], env,
+            control.cancelled, isolation,
+        )
         attempt['checks'] = results
         statuses = {result['status'] for result in results}
+        if 'cancelled' in statuses or control.cancelled():
+            return 'cancelled'
         if statuses == {'passed'}:
             return 'ready_for_review'
         if statuses - {'passed', 'failed'}:
             return 'check_error'
-        if number == 1:
-            prompt = retry_prompt(prompt, results, run_dir)
+        if number < attempts:
+            if route and isolation.remaining <= 0:
+                return 'budget_exhausted'
+            prompt = retry_prompt(
+                prompt, results, run_dir, include_output=isolation is None,
+            )
     return 'checks_failed'
 
 
-def run_task(task_path, settings_path):
+class RunControl:
+    def __init__(self, cancelled=None, on_progress=None):
+        self.cancelled = cancelled or (lambda: False)
+        self.on_progress = on_progress
+        self.stages = []
+
+    def enter(self, phase):
+        self.stages.append(phase)
+        if self.on_progress is not None:
+            self.on_progress(self.stages)
+
+
+def run_task(task_path, settings_path, *, repository=None, control=None):
+    control = control or RunControl()
+    control.enter('preparing')
     task = read_object(task_path)
     config = read_object(settings_path)
     repo_name = required_text(task.get('repo'), 'repo')
-    repositories = config.get('repositories')
-    if not isinstance(repositories, dict) or repo_name not in repositories:
+    current = configured_repositories(config).get(repo_name)
+    repo_config = current if repository is None else repository
+    if repo_config is None:
         raise ValueError(f'Unknown repository alias: {repo_name}')
-    repo_config = repositories[repo_name]
     if not isinstance(repo_config, dict):
         raise ValueError('Repository configuration must be an object')
     parent = settings_path.parent
+    if (
+        repository is not None
+        and isinstance(current, dict)
+        and current.get('isolation') is not None
+        and repo_config.get('isolation') is None
+    ):
+        saved_path = config_path(repo_config.get('path'), parent, 'saved path')
+        active_path = config_path(current.get('path'), parent, 'current path')
+        if saved_path != active_path:
+            raise ValueError('Repository path changed after enabling Docker')
+        # A queued job from an older MCP server can lack isolation metadata.
+        repo_config = dict(
+            repo_config, isolation=current['isolation'],
+            container_checks=current.get('container_checks'),
+        )
+    policy = worker_policy(repo_config)
+    baseline = task.get('baseline', False)
+    if not isinstance(baseline, bool):
+        raise ValueError('baseline must be a boolean')
     repo = config_path(repo_config.get('path'), parent, 'repository path')
     base_ref = required_text(task.get('base_ref'), 'base_ref')
     goal = required_text(task.get('goal'), 'goal')
     acceptance = strings(task.get('acceptance'), 'acceptance')
     names = strings(task.get('checks'), 'checks')
-    registered = repo_config.get('checks')
-    if not isinstance(registered, dict) or set(names) - registered.keys():
-        raise ValueError('Every check must be registered for this repository')
     if len(set(names)) != len(names):
         raise ValueError('Check names must be unique')
+    isolation = None
+    isolate_settings = repo_config.get('isolation')
+    if isolate_settings is not None:
+        if not isinstance(isolate_settings, dict):
+            raise ValueError('isolation must be an object')
+        if not repo_config.get('worker_files'):
+            raise ValueError('Docker isolation requires explicit worker files')
+        isolation = DockerIsolation(isolate_settings, run_process)
+    registered = repo_config.get(check_field(repo_config))
+    if not isinstance(registered, dict) or set(names) - registered.keys():
+        raise ValueError('Every check must be registered for this repository')
     checks = {name: strings(registered[name], name) for name in names}
     worker = strings(config.get('opencode_command', ['opencode']),
                      'opencode_command')
-    executable = shutil.which(worker[0])
-    if not executable:
-        raise ValueError(f'OpenCode executable was not found: {worker[0]}')
-    if os.name == 'nt' and Path(executable).suffix.lower() != '.exe':
-        raise ValueError('Set opencode_command to the native OpenCode .exe')
-    worker[0] = str(Path(executable).absolute())
-    model = required_text(config.get('model', MODEL), 'model')
+    if isolation is None:
+        executable = shutil.which(worker[0])
+        if not executable:
+            raise ValueError(f'OpenCode executable was not found: {worker[0]}')
+        if os.name == 'nt' and Path(executable).suffix.lower() != '.exe':
+            raise ValueError('Set opencode_command to the OpenCode .exe')
+        worker[0] = str(Path(executable).absolute())
+    models = configured_models(config)
+    model = required_text(task.get('model', models[0]), 'task model')
+    if model not in models:
+        raise ValueError('Task model is not configured for this orchestrator')
     provider_names = strings(
         config.get('provider_env_vars', ['DEEPSEEK_API_KEY']),
         'provider_env_vars',
@@ -275,8 +823,6 @@ def run_task(task_path, settings_path):
     if any(not name.endswith('_API_KEY') or not name.isidentifier()
            for name in provider_names):
         raise ValueError('provider_env_vars accepts names ending in _API_KEY')
-    provider_env = {name: os.environ[name] for name in provider_names
-                    if name in os.environ}
     limits = (timeout(config, 'worker_timeout_seconds', 600),
               timeout(config, 'check_timeout_seconds', 120))
     runs = config_path(config.get('runs_dir', '.orchestrator/runs'), parent,
@@ -288,8 +834,7 @@ def run_task(task_path, settings_path):
     env = run_environment()
     root = git(repo, 'rev-parse', '--show-toplevel', env=env)
     repo = Path(root.decode('utf-8').strip())
-    base = git(repo, 'rev-parse', '--verify', '--end-of-options',
-               f'{base_ref}^{{commit}}', env=env).decode('ascii').strip()
+    base = resolve_base(repo, base_ref, env)
     run_id = f'orchestrator-{uuid4().hex[:12]}'
     run_dir = runs / run_id
     worktree = worktrees / run_id / repo.name
@@ -298,8 +843,13 @@ def run_task(task_path, settings_path):
 
     report = {
         'id': run_id, 'repo': repo_name, 'base_commit': base, 'model': model,
-        'worktree': str(worktree), 'patch': None, 'diff_stat': '',
-        'attempts': [],
+        'repository_path': str(repo.resolve()), 'check_names': names,
+        'check_digest': check_digest(repo_config, names),
+        'goal': goal,
+        'worktree': None, 'patch': None, 'diff_stat': '',
+        'worker_files': repo_config.get('worker_files'),
+        'isolation': 'docker' if isolation else None,
+        'baseline': None, 'attempts': [], 'stages': control.stages,
     }
     criteria = '\n'.join(f'- {item}' for item in acceptance)
     prompt = (
@@ -309,24 +859,72 @@ def run_task(task_path, settings_path):
         'runs checks. Leave edits in the worktree for review.\n\n'
         f'Goal\n{goal}\n\nAcceptance criteria\n{criteria}'
     )
+    if report['worker_files']:
+        paths = '\n'.join(f'- {path}' for path in report['worker_files'])
+        prompt += f'\n\nAvailable files\n{paths}'
     started = monotonic()
     created = False
     try:
-        git(repo, 'worktree', 'add', '--detach', str(worktree), base, env=env)
-        created = True
-        report['status'] = execute(
-            worktree, run_dir, worker, model, checks, limits, prompt, report,
-            env, provider_env,
-        )
+        if isolation:
+            isolation.verify_image()
+            report['isolation_image'] = isolation.image
+        if baseline and not control.cancelled():
+            control.enter('baseline')
+            results = run_baseline(
+                repo, base, run_dir, worktree.parent, checks, limits[1], env,
+                control.cancelled, isolation,
+            )
+            statuses = {result['status'] for result in results}
+            status = 'passed'
+            if 'cancelled' in statuses:
+                status = 'cancelled'
+            elif statuses - {'passed', 'failed'}:
+                status = 'error'
+            elif 'failed' in statuses:
+                status = 'failed'
+            report['baseline'] = {'status': status, 'checks': results}
+        if control.cancelled():
+            report['status'] = 'cancelled'
+        elif baseline and report['baseline']['status'] != 'passed':
+            report['status'] = f'baseline_{report["baseline"]["status"]}'
+        else:
+            git(repo, 'worktree', 'add', '--detach', str(worktree), base,
+                env=env)
+            created = True
+            report['worktree'] = str(worktree)
+            if task.get('route') and repository is not None and isolation:
+                report['route'] = task['route']
+                reserved = update_budget(settings_path, repo_name, run_id)
+                report['reserved_rub'] = str(reserved)
+                isolation.remaining = reserved
+            try:
+                credentials = model_environment(config, model, provider_names)
+                report['status'] = execute(
+                    worktree, run_dir, worker, model, checks, limits, prompt,
+                    report, env, credentials, policy, control, isolation,
+                )
+            finally:
+                if report.get('route'):
+                    spent, unknown, _ = task_charges(run_dir)
+                    report['cost_rub'] = float(spent)
+                    report['cost_incomplete'] = unknown
+                    update_budget(
+                        settings_path, repo_name, run_id,
+                        spent=max(reserved, spent) if unknown else spent,
+                    )
     except KeyboardInterrupt:
         report['status'] = 'cancelled'
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         report.update(status='orchestrator_error', error=str(error))
 
+    control.enter('saving')
+    if control.cancelled() and report['status'] != 'orchestrator_error':
+        report['status'] = 'cancelled'
     if created:
         try:
             patch, report['diff_stat'] = snapshot(worktree, base, run_dir, env)
             report['patch'] = str(run_dir / 'changes.patch')
+            report['patch_sha256'] = sha256(patch).hexdigest()
             if not patch and report['status'] == 'ready_for_review':
                 report['status'] = 'no_changes'
         except (OSError, ValueError, subprocess.SubprocessError) as error:

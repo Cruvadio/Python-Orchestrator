@@ -8,11 +8,23 @@ version = "0.1.0"
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
-mcp = ["fastmcp>=2.14,<4"]
+mcp = [
+    "fastmcp>=2.14,<4",
+    "keyring>=25,<27; sys_platform == 'win32'",
+    "pywin32>=306; sys_platform == 'win32'",
+]
 
 [project.scripts]
 orchestrator = "orchestrator:main"
 orchestrator-mcp = "orchestrator_mcp:main"
 
+[project.gui-scripts]
+orchestrator-gui = "orchestrator_gui:main"
+
 [tool.setuptools]
-py-modules = ["orchestrator", "orchestrator_mcp"]
+packages = ["isolation", "benchmarks"]
+py-modules = [
+    "orchestrator", "orchestrator_mcp", "orchestrator_gui",
+    "orchestrator_isolation", "orchestrator_stats", "orchestrator_review",
+    "orchestrator_context",
+]

@@ -1,0 +1,180 @@
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from uuid import uuid4
+
+
+class DockerIsolation:
+    def __init__(self, settings, runner):
+        if settings.get('backend') != 'docker':
+            raise ValueError('The isolation backend must be docker')
+        self.image = settings.get(
+            'image', 'python-orchestrator-isolation:local',
+        )
+        self.run_process = runner
+
+    def docker(self, *args, check=True):
+        result = subprocess.run(
+            ['docker', *args], capture_output=True, timeout=30, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if check and result.returncode:
+            detail = result.stderr.decode('utf-8', errors='replace').strip()
+            raise ValueError(f'Docker {args[0]} failed: {detail}')
+        return result.stdout
+
+    def verify_image(self):
+        raw = self.docker(
+            'image', 'inspect', '--format', '{{.Id}}', self.image,
+        )
+        self.image = raw.decode('ascii').strip()
+
+    @staticmethod
+    def bind(path, target, *, readonly=False):
+        value = str(path.resolve())
+        if ',' in value:
+            raise ValueError('Docker bind paths cannot contain comma')
+        suffix = ',readonly' if readonly else ''
+        return f'type=bind,source={value},target={target}{suffix}'
+
+    @staticmethod
+    def container(name, network):
+        return [
+            'docker', 'run', '--rm', '--name', name, '--network', network,
+            '--read-only', '--cap-drop', 'ALL', '--security-opt',
+            'no-new-privileges', '--pids-limit', '128', '--memory', '2g',
+            '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m',
+        ]
+
+    def run_check(self, command, worktree, log, limit, env, cancelled):
+        name = f'orchestrator-check-{uuid4().hex}'
+        target = f'/work/{worktree.name}'
+        args = [
+            *self.container(name, 'none'), '--mount',
+            self.bind(worktree, target, readonly=True), '--workdir', target,
+            self.image, *command,
+        ]
+        try:
+            return self.run_process(args, worktree, log, limit, env,
+                                    cancelled=cancelled)
+        finally:
+            self.docker('rm', '-f', name, check=False)
+
+    def run_worker(self, worktree, files, prompt, model, key, policy, run_dir,
+                   events, errors, limit, env, cancelled):
+        if not files:
+            raise ValueError('Docker isolation requires explicit worker files')
+        provider, separator, upstream = model.partition('/')
+        if provider != 'proxyapi' or not separator or not upstream:
+            raise ValueError('Docker isolation currently supports ProxyAPI')
+        if not key:
+            raise ValueError('ProxyAPI API key is missing')
+        name = f'orchestrator-worker-{uuid4().hex}'
+        broker = name + '-broker'
+        volume = name + '-relay'
+        self.docker('volume', 'create', volume)
+        usage_log = events.with_name(events.stem + '-proxyapi.jsonl')
+        broker_log = events.with_name(events.stem + '-broker.stderr.log')
+        config = dict(policy, model=model, providers={
+            provider: {
+                'name': 'ProxyAPI',
+                'package': '@opencode/ai/providers/openai-compatible',
+                'settings': {
+                    'baseURL': 'http://127.0.0.1:8765/v1',
+                    'apiKey': 'local-relay',
+                },
+                'models': {upstream: {
+                    'name': upstream, 'capabilities': {'tools': True},
+                    'compatibility': {'reasoningField': 'reasoning_content'},
+                }},
+            },
+        })
+        try:
+            with TemporaryDirectory(prefix='scope-', dir=run_dir) as temporary:
+                scope = Path(temporary).resolve()
+                for file in files:
+                    source = worktree / file
+                    if source.resolve() != source or not source.is_file():
+                        raise ValueError(f'Cannot stage scoped file: {file}')
+                    target = scope / file
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+                mount = f'type=volume,source={volume},target=/relay'
+                extra_mount = []
+                budget = []
+                if hasattr(self, 'remaining'):
+                    script = Path(__file__).parent / 'isolation' / 'relay.py'
+                    extra_mount = ['--mount', self.bind(
+                        script, '/opt/orchestrator/relay.py', readonly=True,
+                    )]
+                    budget = [str(self.remaining)]
+                args = [
+                    *self.container(broker, 'bridge'), '--user', '0:0',
+                    '-i', '--mount', mount, *extra_mount, self.image, 'python',
+                    '/opt/orchestrator/relay.py', 'broker', upstream,
+                    run_dir.name, *budget,
+                ]
+                with usage_log.open('wb') as stdout:
+                    with broker_log.open('wb') as stderr:
+                        relay = subprocess.Popen(
+                            args, stdin=subprocess.PIPE, stdout=stdout,
+                            stderr=stderr,
+                        )
+                try:
+                    relay.stdin.write(key.encode('utf-8') + b'\n')
+                    relay.stdin.flush()
+                    deadline = monotonic() + 15
+                    while usage_log.stat().st_size == 0:
+                        if cancelled():
+                            return 'cancelled', None
+                        if relay.poll() is not None or monotonic() >= deadline:
+                            raise ValueError('ProxyAPI broker failed to start')
+                        sleep(0.1)
+                    args = [
+                        *self.container(name, 'none'), '--mount',
+                        self.bind(scope, '/workspace'), '--mount',
+                        mount + ',readonly', '--workdir', '/workspace',
+                        '-e', 'OPENCODE_DISABLE_PROJECT_CONFIG=1',
+                        '-e', 'OPENCODE_DISABLE_CLAUDE_CODE=1',
+                        '-e', 'OPENCODE_DISABLE_MODELS_FETCH=1',
+                        '-e', 'OPENCODE_CONFIG_CONTENT=' + json.dumps(config),
+                        self.image, 'python', '/opt/orchestrator/relay.py',
+                        'worker', 'opencode', 'run', '--standalone',
+                        '--format', 'json', '--model', model, '--', prompt,
+                    ]
+                    return self.run_process(
+                        args, worktree, events, limit, env, errors,
+                        cancelled=cancelled,
+                    )
+                finally:
+                    self.docker('rm', '-f', name, check=False)
+                    self.docker('rm', '-f', broker, check=False)
+                    relay.stdin.close()
+                    try:
+                        relay.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        relay.kill()
+                        relay.wait()
+                    self.restore_scope(scope, worktree, files)
+        finally:
+            self.docker('volume', 'rm', volume, check=False)
+
+    @staticmethod
+    def restore_scope(scope, worktree, files):
+        for file in files:
+            candidate = scope / file
+            destination = worktree / file
+            if (
+                candidate.resolve() != candidate
+                or destination.resolve() != destination
+            ):
+                raise ValueError(f'Scoped file was replaced by a link: {file}')
+            if candidate.is_file():
+                shutil.copyfile(candidate, destination)
+            elif not candidate.exists():
+                destination.unlink(missing_ok=True)
+            else:
+                raise ValueError(f'Scoped output is not a file: {file}')
