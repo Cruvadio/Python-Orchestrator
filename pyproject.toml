@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 [project.optional-dependencies]
 mcp = [
     "fastmcp>=2.14,<4",
+    "ruff>=0.9,<1",
     "keyring>=25,<27; sys_platform == 'win32'",
     "pywin32>=306; sys_platform == 'win32'",
 ]
@@ -27,5 +28,5 @@ py-modules = [
     "orchestrator", "orchestrator_mcp", "orchestrator_gui",
     "orchestrator_isolation", "orchestrator_stats", "orchestrator_review",
     "orchestrator_context", "orchestrator_batch", "orchestrator_plan",
-    "orchestrator_graph",
+    "orchestrator_graph", "orchestrator_feedback",
 ]

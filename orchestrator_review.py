@@ -1,8 +1,12 @@
 """Local checks and guarded application of archived task patches."""
 
+import ast
 from hashlib import sha256
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sysconfig
 from tempfile import TemporaryDirectory
 
 from orchestrator import (
@@ -129,7 +133,118 @@ def commit_applied(config, folder, report, message):
             'patch_sha256': applied['patch_sha256']}
 
 
-def review(config, folder, report, *, apply=False, graph_base=False):
+def added_tests(before, after, expected, calls):
+    """Only plain appended pytest functions. Never execute candidate code."""
+    if not after.startswith(before) or len(after) - len(before) > 16000:
+        raise ValueError('Only small append-only test additions allowed')
+    suffix = after[len(before):]
+    if len(suffix.splitlines()) > 160 or re.search(
+        r'#.*(?:noqa|type:|ruff:|pragma:)', suffix, re.I,
+    ):
+        raise ValueError('Large patch or suppression directive')
+    old = ast.parse(before)
+    new = ast.parse(after)
+    additions = new.body[len(old.body):]
+    if (not expected or len(set(expected)) != len(expected)
+            or len(additions) != len(expected)
+            or any(not isinstance(n, ast.FunctionDef) for n in additions)
+            or {n.name for n in additions} != set(expected)
+            or any(getattr(n, 'name', '') in expected for n in old.body)
+            or any(ast.dump(a) != ast.dump(b)
+                   for a, b in zip(old.body, new.body))):
+        raise ValueError('Expected exactly the requested new tests')
+    for fn in additions:
+        if (not fn.name.startswith('test_') or fn.decorator_list
+                or fn.returns or fn.args.defaults or fn.args.kw_defaults
+                or getattr(fn, 'type_params', [])
+                or any(a.annotation for a in ast.walk(fn.args)
+                       if isinstance(a, ast.arg))):
+            raise ValueError('Unsafe test signature')
+        if not any(
+            isinstance(n, ast.Assert) and isinstance(n.test, ast.Compare)
+            and len(n.test.ops) == 1
+            and isinstance(n.test.ops[0], (ast.Eq, ast.Is))
+            and any(isinstance(x, (ast.Name, ast.Call))
+                    for x in ast.walk(n.test.left))
+            and ast.dump(n.test.left) != ast.dump(n.test.comparators[0])
+            for n in fn.body
+        ):
+            raise ValueError('Missing direct comparison assertion')
+        for node in ast.walk(fn):
+            if isinstance(node, ast.ImportFrom) and (
+                node.module == 'decimal' and not node.level
+                and all(a.name == 'Decimal' and not a.asname
+                        for a in node.names)
+            ):
+                continue
+            if (isinstance(node, (ast.Import, ast.ImportFrom, ast.Global,
+                                  ast.Nonlocal, ast.Try, ast.Return, ast.With,
+                                  ast.Lambda, ast.ClassDef,
+                                  ast.AsyncFunctionDef,
+                                  ast.Yield, ast.YieldFrom, ast.Delete))
+                    or isinstance(node, ast.FunctionDef) and node is not fn
+                    or isinstance(node, ast.Attribute)
+                    and node.attr.startswith('_')
+                    or isinstance(node, (ast.Attribute, ast.Subscript))
+                    and isinstance(node.ctx, ast.Store)
+                    or isinstance(node, ast.Call)
+                    and ast.unparse(node.func) not in calls):
+                raise ValueError('Test operation requires manual review')
+
+
+def automatic_check(repo, entry, folder, report, files, private, expected,
+                    apply, commit):
+    route = report['route']['routing']
+    if (route['task_type'] != 'unit_test' or route['risk'] != 'low'
+            or route['complexity'] != 'small' or route.get('pro_review')
+            or len(expected) != route.get('batch_size', 1)
+            or files != report['worker_files'] or len(files) != 1
+            or not re.fullmatch(r'(?:.*/)?test_\w+\.py', files[0])
+            or not entry.get('isolation')
+            or set(report['check_names']) != set(entry['container_checks'])
+            or (report.get('baseline') or {}).get('status') != 'passed'):
+        raise ValueError('Outside automatic test policy')
+    policy = entry.get('auto_review', {})
+    if not isinstance(policy, dict) or not isinstance(
+        policy.get('calls', []), list,
+    ) or not all(isinstance(s, str) for s in policy.get('calls', [])):
+        raise ValueError('Invalid automatic review policy')
+    if apply and (not isinstance(policy.get('files'), list)
+                  or files[0] not in policy['files']
+                  or policy.get('apply') is not True
+                  or commit and policy.get('commit') is not True):
+        raise ValueError('Automatic writes not authorized for this file')
+    counts = []
+    for stage in (report['baseline'], report['attempts'][-1]):
+        counts.append({})
+        for check in stage['checks']:
+            log = folder / check['log']
+            if log.resolve().parent != folder or check['status'] != 'passed':
+                raise ValueError('Invalid check evidence')
+            match = re.search(r'^(\d+) passed in [\d.]+s\s*\Z',
+                              log.read_text('utf8'), re.M)
+            if match:
+                counts[-1][check['name']] = int(match[1])
+    if not any(counts[1].get(k) == v + len(expected)
+               for k, v in counts[0].items()):
+        raise ValueError('Cannot confirm pytest count increase')
+    name = files[0]
+    before = git(repo, 'show', report['base_commit'] + ':' + name,
+                 env=private).decode()
+    after = git(repo, 'show', ':' + name, env=private).decode()
+    calls = {'len', 'list', 'isinstance', 'all', 'Decimal', 'type'}
+    added_tests(before, after, expected, calls.union(policy.get('calls', [])))
+    ruff = (shutil.which('ruff', path=sysconfig.get_path('scripts'))
+            or shutil.which('ruff'))
+    if not ruff:
+        raise ValueError('Ruff unavailable')
+    subprocess.run([ruff, 'check', '--isolated', '--no-cache', '--select',
+                    'E9,F', '-'], input=after.encode(), capture_output=True,
+                   timeout=15, check=True, env=run_environment())
+
+
+def review(config, folder, report, *, apply=False, graph_base=False,
+           expected_tests=None, commit=False):
     if (report['status'] != 'ready_for_review'
             or not report.get('attempts')):
         raise ValueError('Task is not ready for review')
@@ -168,6 +283,9 @@ def review(config, folder, report, *, apply=False, graph_base=False):
         patch.write_bytes(data)
         private = dict(env, GIT_INDEX_FILE=str(Path(temp) / 'index'))
         files = inspect_patch(repo, base, allowed, patch, private)
+        if expected_tests is not None:
+            automatic_check(repo, entry, folder, report, files, private,
+                            expected_tests, apply, commit)
         if graph_base:
             if apply:
                 raise ValueError('Graph review cannot apply patches')

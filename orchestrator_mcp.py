@@ -326,6 +326,9 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'Delegate scoped local coding changes. Use list_repositories to '
             'find allowed repositories. Read get_settings for allowed files, '
             'checks and model defaults. For discovery use analyze_task. '
+            'For authorized Flash tasks execute_task handles routing, '
+            'baseline, work and checks. Automatic writes require explicit '
+            'authorization and repository policy. '
             'For automatic delegation first use '
             'route_task. Only submit when delegate is true, passing the same '
             'files and checks plus returned routing and model. Use '
@@ -406,6 +409,7 @@ def create_server(config, jobs, *, allow_file_selection=False):
             isolated = entry.get('isolation') is not None
             repositories[alias] = {
                 'automation': automation(settings, entry),
+                'auto_review': entry.get('auto_review', {}),
                 'path': str(config_path(entry['path'], config.parent, alias)),
                 'checks': list(entry.get(check_field(entry), {})),
                 'files': entry.get('worker_files'),
@@ -735,6 +739,79 @@ def create_server(config, jobs, *, allow_file_selection=False):
         if message is None:
             return f"Apply task {report['id']}"
         return required_text(message, 'message')
+
+    @mcp.tool
+    async def execute_task(
+        repo: str, goal: str, files: list[str], checks: list[str],
+        routing: Assessment, acceptance: list[str],
+        base_ref: str = 'HEAD', auto_review: bool = False,
+        expected_tests: list[str] | None = None, apply: bool = False,
+        commit: bool = False, message: str | None = None,
+    ) -> dict:
+        """Run one Flash task. Writes require opt-in. Do not retry on timeout.
+
+        For automatic review specify exact new pytest names. On uncertainty
+        use the returned task_id for manual review. No push or Pro calls.
+        """
+        if (commit and not apply or apply and not auto_review
+                or message is not None and not commit or routing.pro_review):
+            raise ToolError('Invalid write flags or Pro review requested')
+        if message is not None:
+            required_text(message, 'message')
+        if auto_review and (not expected_tests
+                            or len(set(expected_tests)) != routing.batch_size
+                            or len(expected_tests) != routing.batch_size):
+            raise ToolError('Specify one distinct test name per item')
+        routing = routing.model_copy(update={'flash_only': True})
+        draft = prepare_task(repo, goal, acceptance, files, checks, routing,
+                             base_ref)
+        if not draft['delegate']:
+            return dict(draft, status='local', requires_review=True)
+        args = draft['submission']
+        args['routing'] = routing
+        job = submit(**args)
+        task_id = job['task_id']
+        while job['state'] in ('queued', 'running'):
+            await asyncio.sleep(0.5)
+            job = task_status(task_id)
+        if job['state'] != 'finished':
+            return dict(job, task_id=task_id, requires_review=True)
+        brief = result_for(task_id, True)['report']
+        result = dict(brief, task_id=task_id, requires_review=True)
+        if brief['status'] == 'checks_failed':
+            _, report = finished(task_id)
+            if report.get('repair_context'):
+                result['repair_context'] = report['repair_context']
+        if not auto_review or brief['status'] != 'ready_for_review':
+            return result
+        with locked_config(config):
+            folder, report = finished(task_id)
+            with locked_config(folder / 'review.json'):
+                try:
+                    details = review(config, folder, report, apply=apply,
+                                     expected_tests=expected_tests,
+                                     commit=commit)
+                    if apply:
+                        write_json(folder / 'applied.json', details)
+                        result.update(applied=True, status='applied')
+                    else:
+                        write_json(folder / 'preflight.json', details)
+                        result.update(status='accepted')
+                    write_json(folder / 'review.json', {
+                        'decision': 'accepted', 'automatic': True,
+                        'patch_sha256': details['patch_sha256'],
+                        'expected_tests': expected_tests,
+                    })
+                    result.update(files=details['files'], review='accepted',
+                                  requires_review=False)
+                    if commit:
+                        subject = commit_message(report, message)
+                        result.update(commit_reviewed(folder, report, subject))
+                        result.update(status='committed')
+                except (ValueError, SyntaxError, OSError,
+                        subprocess.SubprocessError) as error:
+                    result.update(reason=str(error), requires_review=True)
+                return result
 
     @mcp.tool
     def apply_task(task_id: str, patch_sha256: str, reviewed: bool,

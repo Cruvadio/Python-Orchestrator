@@ -109,7 +109,7 @@ def summary(report):
             k: v for k, v in report['pro_review'].items()
             if k in ('accepted', 'cost_rub', 'status')
         }
-    for key in ('elapsed_seconds', 'patch_sha256', 'cost_rub',
+    for key in ('elapsed_seconds', 'patch_sha256', 'cost_rub', 'stop_reason',
                 'cost_incomplete', 'review', 'applied', 'cleaned', 'commit'):
         if report.get(key) is not None:
             result[key] = report[key]

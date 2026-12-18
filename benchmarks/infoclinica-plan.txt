@@ -1,0 +1,7 @@
+Добавь по одному независимому pytest тесту fetch_source_rows на моках:
+- Для BI_CLIENTS_BDATE_PAGINATED с key_sets={} ожидай KeyError PCODE и проверь отсутствие обоих чтений.
+- Для BI_CLIENTS_BDATE_PAGINATED при key_sets={'PCODE': [9, 3, 9], 'SCHEDID': [7]} проверь передачу только списка PCODE в исходном порядке с повторами и возврат непустого DataFrame без копии и без пагинации.
+- Для BI_SCHEDULE_TREATCODE_PAGINATED с обоими ключами SCHEDID и TREATCODE проверь приоритет TREATCODE, сохранение extra_clauses='FILIAL = 1' и возврат непустого результата без пагинации.
+- Для BI_CLIENTS_BDATE_PAGINATED с пустым списком PCODE и пустым ответом проверь пустую схему результата PCODE Int64, BDATE String и отсутствие пагинации.
+- Для полного чтения BI_SCHEDULE_PAGINATED с явно переданным key_sets=None проверь передачу extra_clauses, date_filter и date_mode без изменений и отсутствие чтения по ключам.
+- Для BI_SCHEDULE_TREATCODE_PAGINATED с key_sets только SCHEDID проверь KeyError TREATCODE и отсутствие обоих чтений.

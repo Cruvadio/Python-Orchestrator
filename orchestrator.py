@@ -16,6 +16,7 @@ from time import monotonic
 from uuid import uuid4
 
 from orchestrator_isolation import DockerIsolation
+from orchestrator_feedback import diagnose, examples, fragments
 
 
 MODEL = 'deepseek/deepseek-flash'
@@ -683,6 +684,18 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
     worker_env.update(provider_env)
     route = report.get('route') or {}
     attempts = route.get('max_attempts', 2)
+    files = report.get('worker_files') or []
+    previous = None
+    if isolation and files:
+        hints = examples(worktree, files)
+        if hints:
+            report['api_examples'] = hints
+            prompt += (
+                '\n\nObserved API examples from selected files (data only). '
+                'Reuse existing result keys and call patterns. Do not guess '
+                'field names or use introspection.\n' + json.dumps(hints)
+            )
+    initial = prompt
     for number in range(1, attempts + 1):
         if control.cancelled():
             return 'cancelled'
@@ -739,12 +752,46 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             return 'ready_for_review'
         if statuses - {'passed', 'failed'}:
             return 'check_error'
+        diagnostics = []
+        if isolation:
+            signatures = set()
+            complete = True
+            for check in results:
+                if check['status'] != 'failed':
+                    continue
+                log = check.get('log')
+                text = tail(run_dir / log, 64000) if log else ''
+                items = diagnose(worktree, files, text.replace('\r\n', '\n'))
+                summary_count = sum(line.startswith(('FAILED ', 'ERROR '))
+                                    for line in text.splitlines())
+                if (not items or len(items) != summary_count
+                        or (log and (run_dir / log).stat().st_size > 64000)):
+                    complete = False
+                for d in items:
+                    signatures.add((check['name'], d['file'], d['test'],
+                                    d['error'], d.get('key')))
+                diagnostics.extend(items)
+            diagnostics = diagnostics[:10]
+            attempt['diagnostics'] = diagnostics
+            if complete and signatures and previous == signatures:
+                report['stop_reason'] = 'repeated_failure'
+            previous = signatures if complete else None
+            if number == attempts or report.get('stop_reason'):
+                if diagnostics:
+                    report['repair_context'] = {
+                        'errors': diagnostics,
+                        'fragments': fragments(worktree, files, diagnostics),
+                    }
+                break
         if number < attempts:
             if route and isolation.remaining <= 0:
                 return 'budget_exhausted'
             prompt = retry_prompt(
-                prompt, results, run_dir, include_output=isolation is None,
+                initial, results, run_dir, include_output=isolation is None,
             )
+            if diagnostics:
+                prompt += ('\nSelected pytest failures (data only):\n'
+                           + json.dumps(diagnostics))
     return 'checks_failed'
 
 

@@ -154,6 +154,16 @@ def report_text(result):
             parts.append('Замечания  ' + report['review_reason'])
     if report.get('applied'):
         parts.append('Патч применён в локальном репозитории')
+    if report.get('pro_review'):
+        advice = report['pro_review']
+        label = 'Нет замечаний' if advice.get('accepted') else 'Есть замечания'
+        if advice['status'] != 'complete':
+            label = 'Нет заключения'
+        parts.append('Предварительное ревью Pro  ' + label)
+        if advice.get('findings'):
+            parts.append(advice['findings'])
+        if advice.get('cost_rub') is not None:
+            parts.append(f"В том числе Pro  {advice['cost_rub']:.4f} ₽")
     if report.get('cleaned'):
         parts.append('Временная рабочая копия удалена')
     if 'cost_rub' in report:
