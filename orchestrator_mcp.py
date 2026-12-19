@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from time import sleep
+from time import monotonic, sleep
 from typing import Literal
 from uuid import UUID, uuid4
 import warnings
@@ -17,6 +17,7 @@ import warnings
 from fastmcp import FastMCP
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
 from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator import (
@@ -48,7 +49,7 @@ from orchestrator_router import (
     SENSITIVE_PATH, assess_route, cloud_allowed, tier_model,
 )
 from orchestrator_plan import decompose
-from orchestrator_graph import Graphs, integrate
+from orchestrator_graph import Graphs, integrate, graph_digest, final_checks
 from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_sessions import Reviewer
 from orchestrator_audit import batch_audit, verified_dir, verify
@@ -191,6 +192,50 @@ def list_history(jobs, runs, job_status):
                                             item['task_id']), reverse=True)
 
 
+def payload_size(data):
+    return len(json.dumps(data, ensure_ascii=False, default=str,
+                          separators=(',', ':')).encode())
+
+
+class ContextMeter(Middleware):
+    """Keep only counts for this server process, never payloads."""
+
+    def __init__(self):
+        self.calls = {}
+
+    async def on_call_tool(self, context, call_next):
+        request = context.message
+        if request.name == 'get_context_usage':
+            return await call_next(context)
+        name = request.name
+        row = self.calls.setdefault(name, dict(
+            calls=0, errors=0, input_bytes=0, text_bytes=0,
+            structured_bytes=0,
+        ))
+        row['calls'] += 1
+        row['input_bytes'] += payload_size(request.arguments or {})
+        try:
+            answer = await call_next(context)
+        except Exception:
+            row['errors'] += 1
+            raise
+        row['text_bytes'] += sum(
+            len(getattr(part, 'text', '').encode()) for part in answer.content
+        )
+        structured = getattr(answer, 'structured_content', None)
+        if structured is not None:
+            row['structured_bytes'] += payload_size(structured)
+        return answer
+
+    def snapshot(self):
+        rows = {k: v.copy() for k, v in self.calls.items()}
+        totals = {k: sum(row[k] for row in rows.values()) for k in (
+            'calls', 'errors', 'input_bytes', 'text_bytes', 'structured_bytes'
+        )}
+        return dict(tools=rows, totals=totals,
+                    context_bytes=totals['input_bytes'] + totals['text_bytes'])
+
+
 class Assessment(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -243,7 +288,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'prepare_task to validate a draft without running it. '
             'For simple work use local templates without a planning model. '
             'For larger work call decompose_task on bounded requirements. '
-            'Use start_task_graph for authorized parallel execution. '
+            'Use execute_task_graph for authorized bounded graphs. '
+            'Use start_task_graph for manual parallel execution. '
             'Review each full patch before decide_graph_node. '
             'Keep local and blocked groups with Codex. Validate each ready '
             'group with route_task before submitting, only when authorized. '
@@ -262,6 +308,17 @@ def create_server(config, jobs, *, allow_file_selection=False,
         ),
     )
     active = {}
+
+    meter = ContextMeter()
+    mcp.add_middleware(meter)
+
+    @mcp.tool
+    def get_context_usage() -> dict:
+        """Process totals, excluding this tool. UTF-8 bytes, not billed tokens.
+
+        Compare snapshots before/after. Structured copies tracked separately.
+        """
+        return meter.snapshot()
 
     def runs_dir():
         settings = read_object(config)
@@ -1062,7 +1119,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         except ToolError as error:
             raise ValueError(str(error)) from error
         if (str(path) != options['path']
-                or set(options['checks']) - entry.get(check_field(entry), {})
+                or not set(options['checks']).issubset(
+                    entry.get(check_field(entry), {}))
                 or check_digest(entry, options['checks'])
                 != options['digest']):
             raise ValueError('Repository or checks changed')
@@ -1098,6 +1156,38 @@ def create_server(config, jobs, *, allow_file_selection=False,
             )
         except ToolError as error:
             raise ValueError(str(error)) from error
+
+    def release_checked(graph):
+        if graph['cancelled'] or graph['options']['risk'] != 'low':
+            return
+        settings = read_object(config)
+        entry = configured_repositories(settings).get(graph['repo'], {})
+        allowed = entry.get('graph_auto_files')
+        if (not isinstance(allowed, list)
+                or not graph['options']['flash_only']
+                or set(graph['options']['checks'])
+                != set(entry.get('container_checks', {}))):
+            return
+        for node in graph['groups']:
+            if (node['state'] != 'ready_for_review'
+                    or node['task_type'] != 'small_fix'
+                    or not all(f in allowed for f in node['files'])):
+                continue
+            folder, report = finished(node['task_id'])
+            if ((report.get('baseline') or {}).get('status') != 'passed'
+                    or not report.get('isolation_image')
+                    or report['repo'] != graph['repo']
+                    or set(report['worker_files']) != set(node['files'])
+                    or set(report.get('check_names', []))
+                    != set(graph['options']['checks'])):
+                continue
+            try:
+                details = review(config, folder, report, graph_base=True)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                continue
+            if set(details['files']) == set(node['files']):
+                node.update(state='accepted', automatic=True,
+                            digest=details['patch_sha256'])
 
     def tick(graph_id, action=None):
         return graphs.tick(graph_id, graph_status, launch_graph_node, action)
@@ -1138,10 +1228,69 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     path=str(path), digest=check_digest(entry, checks))
         return tick(graphs.create(plan, opts, max_parallel))
 
+    async def drive(graph_id, wait_seconds, auto_accept):
+        if not 0 <= wait_seconds <= 3600:
+            raise ToolError('Invalid wait duration')
+        deadline = monotonic() + wait_seconds
+        while True:
+            graph = await asyncio.to_thread(
+                tick, graph_id, release_checked if auto_accept else None,
+            )
+            result = graph_digest(graph)
+            if result['status'] != 'running' or monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(1, max(0, deadline - monotonic())))
+        if result['status'] == 'accepted':
+            directory = graphs.path(graph_id).parent
+            try:
+                checks = await asyncio.to_thread(
+                    final_checks, config, graph, directory,
+                )
+                result['checks'] = {c['name']: c['status'] for c in checks}
+                if checks and all(c['status'] == 'passed' for c in checks):
+                    diff = get_task_graph_diff(graph_id)
+                    result.update(status='ready_for_review',
+                                  patch_sha256=diff['patch_sha256'])
+                else:
+                    result['status'] = 'checks_failed'
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+                result['status'] = 'verification_failed'
+            write_json(directory / 'summary.json', result)
+        return result
+
     @mcp.tool
-    def get_task_graph(graph_id: str) -> dict:
+    async def execute_task_graph(
+        repo: str, goal: str, files: list[str], checks: list[str],
+        risk: Literal['low', 'medium', 'high'], requires_investigation: bool,
+        authorized: bool, base_ref: str = 'HEAD', max_batch: int = 10,
+        max_parallel: int = 2, auto_accept: bool = False,
+        wait_seconds: int = 120,
+    ) -> dict:
+        """Flash only. Auto-release scoped graph_auto_files after checks.
+
+        Never writes the main checkout. Resume by ID, never resubmit.
+        Review every combined diff page before using the result.
+        """
+        if not 0 <= wait_seconds <= 3600:
+            raise ToolError('Invalid wait duration')
+        graph = start_task_graph(
+            repo, goal, files, checks, risk, requires_investigation,
+            authorized, base_ref, max_batch, True, max_parallel,
+        )
+        return await drive(graph['graph_id'], wait_seconds, auto_accept)
+
+    @mcp.tool
+    async def resume_task_graph(
+        graph_id: str, wait_seconds: int = 120, auto_accept: bool = False,
+    ) -> dict:
+        """Continue an authorized graph. No duplicate child submissions."""
+        return await drive(graph_id, wait_seconds, auto_accept)
+
+    @mcp.tool
+    def get_task_graph(graph_id: str, compact: bool = False) -> dict:
         """Reconcile saved status and dispatch newly available work."""
-        return tick(graph_id)
+        graph = tick(graph_id)
+        return graph_digest(graph) if compact else graph
 
     @mcp.tool
     def decide_graph_node(
@@ -1233,9 +1382,34 @@ def create_server(config, jobs, *, allow_file_selection=False,
         return {'task_id': task_id, 'report_path': str(path), 'report': report}
 
     @mcp.tool
-    def get_task_result(task_id: str, compact: bool = False) -> dict:
-        """Use compact for status and checks. Default includes log tails."""
-        return result_for(task_id, compact)
+    def get_task_result(
+        task_id: str, compact: bool = False,
+        detail: Literal['full', 'summary', 'issues', 'status'] | None = None,
+    ) -> dict:
+        """Choose detail explicitly or use legacy compact/full. No raw logs
+        outside full. Issues include scoped diagnostics for the final attempt.
+        """
+        if detail in (None, 'full', 'summary'):
+            return result_for(task_id, compact if detail is None
+                              else detail == 'summary')
+        state = task_status(task_id)
+        result = dict(task_id=task_id, state=state['state'])
+        if state['state'] != 'finished':
+            return dict(result, phase=state.get('phase'))
+        report = read_object(Path(state['report_path']))
+        result['status'] = report['status']
+        if detail == 'status':
+            return result
+        runs = report.get('attempts') or [report.get('baseline') or {}]
+        attempt = runs[-1]
+        result['failed'] = [c['name'] for c in attempt.get('checks', [])
+                            if c['status'] != 'passed']
+        if result['status'] != 'ready_for_review':
+            result['diagnostics'] = attempt.get('diagnostics', [])[:5]
+            ctx = report.get('repair_context') or {}
+            if ctx.get('fragments'):
+                result['fragments'] = ctx['fragments'][:3]
+        return result
 
     @mcp.tool
     def get_task_summary(task_id: str) -> dict:

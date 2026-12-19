@@ -1,0 +1,16 @@
+{
+  "key": "8273caa1bf5119fa76db76e4281a1f5e67942e4a0a0a4398b9232249a4d71b20",
+  "model": "gpt-6.2-sol",
+  "usage": {
+    "input_tokens": 18843,
+    "cached_input_tokens": 0,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 936,
+    "reasoning_output_tokens": 266
+  },
+  "seconds": 23.7,
+  "total": 24.14,
+  "status": "passed",
+  "credits": 1.17615,
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17"
+}

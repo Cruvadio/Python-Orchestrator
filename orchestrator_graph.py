@@ -5,7 +5,12 @@ from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from orchestrator import git, locked_config, read_object, run_environment
+from orchestrator import (
+    check_digest, config_path, configured_repositories, git, locked_config,
+    read_object, resolve_base, run_baseline, run_environment, run_process,
+    timeout,
+)
+from orchestrator_isolation import DockerIsolation
 from orchestrator_review import archive
 
 
@@ -38,6 +43,83 @@ def integrate(repo, original, nodes, directory):
             tree, '-p', original, '-m', 'Reviewed task graph inputs',
             env=env,
         ).decode().strip()
+
+
+def graph_digest(graph):
+    """Local summary without prompts, logs, worktree paths or raw diffs."""
+    nodes = []
+    cost = 0
+    unknown = False
+    for group in graph['groups']:
+        state = group['state']
+        node = dict(id=group['id'], state=state)
+        if group.get('task_id'):
+            node['task_id'] = group['task_id']
+        if group.get('report_path'):
+            report = read_object(Path(group['report_path']))
+            attempts = report.get('attempts', [])
+            node['attempts'] = len(attempts)
+            last = attempts[-1] if attempts else report.get('baseline') or {}
+            node['checks'] = {c['name']: c['status']
+                              for c in last.get('checks', [])}
+            node['changes'] = report.get('diff_stat', '')[:400]
+            if state == 'ready_for_review':
+                node['patch_sha256'] = report.get('patch_sha256')
+            cost += report.get('cost_rub') or 0
+            unknown |= bool(report.get('cost_incomplete')
+                            or report.get('cost_rub') is None)
+            if state == 'failed':
+                node['outcome'] = report['status']
+            if state == 'failed' and attempts:
+                node['issues'] = attempts[-1].get('diagnostics', [])[:3]
+        elif group.get('task_id'):
+            unknown = True
+        nodes.append(node)
+    states = {n['state'] for n in nodes}
+    if graph['cancelled']:
+        status = 'cancelled'
+    elif states & ACTIVE:
+        status = 'running'
+    elif 'ready_for_review' in states:
+        status = 'needs_review'
+    elif states == {'accepted'}:
+        status = 'accepted'
+    else:
+        status = 'incomplete'
+    return dict(graph_id=graph['graph_id'], status=status, nodes=nodes,
+                cost_rub=round(cost, 6), cost_incomplete=unknown,
+                requires_review=True)
+
+
+def final_checks(config, graph, directory):
+    """Test the union, including changes from independent siblings."""
+    settings = read_object(config)
+    entry = configured_repositories(settings)[graph['repo']]
+    opts = graph['options']
+    repo = Path(opts['path'])
+    env = run_environment()
+    base = graph['base_ref']
+    if (graph['cancelled'] or not graph['groups']
+            or any(n['state'] != 'accepted' for n in graph['groups'])
+            or resolve_base(repo, 'HEAD', env) != base
+            or config_path(entry['path'], config.parent, 'repo') != repo
+            or any(set(node['files']) - set(entry.get('worker_files') or [])
+                   for node in graph['groups'])
+            or check_digest(entry, opts['checks']) != opts['digest']):
+        raise ValueError('Graph or configuration changed')
+    docker = DockerIsolation(entry['isolation'], run_process)
+    docker.verify_image()
+    for node in graph['groups']:
+        report = read_object(Path(node['report_path']))
+        if report['isolation_image'] != docker.image:
+            raise ValueError('Docker image changed')
+    tip = integrate(repo, base, graph['groups'], directory)
+    checks = {k: entry['container_checks'][k] for k in opts['checks']}
+    return run_baseline(
+        repo, tip, directory, directory, checks,
+        timeout(settings, 'check_timeout_seconds', 120), env,
+        isolation=docker,
+    )
 
 
 class Graphs:
@@ -77,9 +159,9 @@ class Graphs:
             state = current['state']
             if state == 'finished':
                 state = current['outcome']
-                if state == 'ready_for_review':
+                if current.get('report_path'):
                     node['report_path'] = current['report_path']
-                elif state != 'cancelled':
+                if state not in ('ready_for_review', 'cancelled'):
                     node['reason'] = state
                     state = 'failed'
             node['state'] = state
