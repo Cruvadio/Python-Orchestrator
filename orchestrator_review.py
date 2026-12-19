@@ -104,7 +104,8 @@ def appended_tests(before, after, names):
     return before + '\n\n' + '\n\n'.join(reversed(parts))
 
 
-def test_review_input(config, folder, report, names, *, relocate=False):
+def test_review_input(config, folder, report, names, *, relocate=False,
+                      scope=None):
     """Derive review input from the archived diff in a private index."""
     repo, entry = target(config, report)
     allowed = set(entry.get('worker_files') or [])
@@ -134,7 +135,7 @@ def test_review_input(config, folder, report, names, *, relocate=False):
         raise ValueError('Review changes to existing tests separately')
     return review_request(
         after[len(before):], names, report['goal'], report['acceptance'],
-        report['attempts'][-1].get('diagnostics'),
+        report['attempts'][-1].get('diagnostics'), scope=scope,
     )
 
 

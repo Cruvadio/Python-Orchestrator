@@ -169,7 +169,7 @@ def field_type(fn, value):
     return kinds[0] if len(set(kinds)) == 1 else None
 
 
-def describe(data, meta):
+def describe(data, meta, field_types=None):
     fn = function_node(data, meta['function'])
     lines = []
     if meta['parameters'] is not None:
@@ -178,8 +178,11 @@ def describe(data, meta):
     if meta['keys']:
         values = fields(fn, meta['keys'])
         if meta['typed']:
-            hints = [k + ': ' + (field_type(fn, values[k]) or 'unknown')
-                     for k in meta['keys']]
+            types = {k: field_type(fn, values[k]) or 'unknown'
+                     for k in meta['keys']}
+            if field_types is not None:
+                field_types.update(types)
+            hints = [k + ': ' + t for k, t in types.items()]
             lines.append('Static field type hints: ' + ', '.join(hints))
     result = '\n'.join(lines)
     if len(result) > 1600:
@@ -216,7 +219,7 @@ def contract(repo, base, files, profile, keys, cache, *,
     keys = sorted(keys)
     meta = dict(version=1, blob=oid, function=function, keys=keys)
     if typed or signature:
-        meta.update(version=2, parameters=parameters, typed=typed)
+        meta.update(version=3, parameters=parameters, typed=typed)
     digest = sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
     path = cache / f'{digest}.json'
     cache.mkdir(parents=True, exist_ok=True)
@@ -226,28 +229,35 @@ def contract(repo, base, files, profile, keys, cache, *,
             if not isinstance(saved, dict):
                 raise ValueError('Invalid cache')
             extra = saved.pop('extra', '')
+            types = saved.pop('field_types', {})
             checksum = saved.pop('checksum', None)
             hit = saved == meta and isinstance(extra, str)
-            if meta['version'] == 2:
+            if meta['version'] == 3:
                 hit = hit and checksum == sha256(
-                    (digest + extra).encode()).hexdigest()
+                    (digest + extra + json.dumps(types)).encode()).hexdigest()
             else:
                 hit = hit and not extra
         except (FileNotFoundError, ValueError):
             hit = False
         if not hit:
             data = read_blob(repo, oid, env)
-            if meta['version'] == 2:
-                extra = describe(data, meta)
-                checksum = sha256((digest + extra).encode()).hexdigest()
-                atomic(path, dict(meta, extra=extra, checksum=checksum))
+            if meta['version'] == 3:
+                types = {}
+                extra = describe(data, meta, types)
+                checksum = sha256(
+                    (digest + extra + json.dumps(types)).encode()).hexdigest()
+                atomic(path, dict(meta, extra=extra, checksum=checksum,
+                                  field_types=types))
             else:
                 extract(data, function, keys)
                 extra = ''
                 atomic(path, meta)
     hint = ''
     if keys:
-        hint = f"Verified return keys of {function}(): " + ', '.join(keys)
+        hint = (f"Selected return keys of {function}() (not exhaustive): "
+                + ', '.join(keys))
+    if typed:
+        meta['field_types'] = types
     if extra:
         hint = (hint + '\n' + extra).lstrip()
     return hint, dict(meta, cached=hit)

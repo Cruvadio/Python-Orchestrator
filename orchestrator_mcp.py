@@ -585,7 +585,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     baseline: bool | None = None,
                     files: list[str] | None = None,
                     routing: Assessment | None = None, *,
-                    graph_job=None) -> dict:
+                    graph_job=None, review_scope=None) -> dict:
         """Use saved settings. Files may narrow the configured file list."""
         settings = read_object(config)
         models = configured_models(settings)
@@ -655,6 +655,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'source': source,
             'baseline': baseline,
             'route': decision,
+            'review_scope': review_scope,
             'graph_id': graph_job['graph_id'] if graph_job else None,
         })
         write_json(folder / 'repository.json', {
@@ -849,6 +850,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         contract_name: str | None = None,
         contract_keys: list[str] | None = None,
         contract_signature: bool = False, contract_types: bool = False,
+        focused_review: bool = False,
     ) -> dict:
         """Run one Flash task. Writes require opt-in. Do not retry on timeout.
 
@@ -858,9 +860,11 @@ def create_server(config, jobs, *, allow_file_selection=False,
         review_retries corrections. It never writes to the main checkout.
         Set contract_name with contract_keys and/or contract_signature only
         when authorized. contract_types adds approved static type hints.
+        focused_review=true limits persistent review to flagged functions.
+        Independent batch review of the full candidate is still required.
         """
         if (not 0 <= review_retries <= 2
-                or review_retries and not persistent_review
+                or (review_retries or focused_review) and not persistent_review
                 or persistent_review and (
                     not auto_review or apply or commit or len(files) != 1
                     or routing.task_type != 'unit_test'
@@ -897,6 +901,11 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 typed=contract_types,
             )
             args['goal'] += '\n\n' + hint
+        if focused_review:
+            args['review_scope'] = dict(
+                function=(evidence or {}).get('function'),
+                field_types=(evidence or {}).get('field_types', {}),
+            )
         job = submit(**args)
         task_id = job['task_id']
         while job['state'] in ('queued', 'running'):

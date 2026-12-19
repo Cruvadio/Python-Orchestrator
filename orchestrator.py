@@ -906,6 +906,8 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
         'isolation': 'docker' if isolation else None,
         'baseline': None, 'attempts': [], 'stages': control.stages,
     }
+    if task.get('review_scope'):
+        report['review_scope'] = task['review_scope']
     criteria = '\n'.join(f'- {item}' for item in acceptance)
     prompt = (
         'Implement the following task in the current Git worktree. '

@@ -74,6 +74,7 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         write_json(path, dict(
             id=self.run.name, repo='fixture', repository_path=str(self.repo),
             status='ready_for_review', route=task['route'],
+            review_scope=task.get('review_scope'),
             model=task['model'], isolation_image='fixture',
             goal=task['goal'], acceptance=task['acceptance'],
             worker_files=[self.file.name], base_commit=self.base,
@@ -123,7 +124,8 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         report = read_object(self.run / 'report.json')
         self.assertEqual(report['worker_files'], [self.file.name])
         self.assertEqual(report['goal'], self.params['goal'] +
-                         '\n\nVerified return keys of plan(): labels')
+                         '\n\nSelected return keys of plan() '
+                         '(not exhaustive): labels')
         cache = self.config.parent / 'contract-cache'
         args = ([self.file.name], profile, ['labels'], cache)
         with patch('orchestrator_contracts.extract') as parse:
@@ -217,6 +219,60 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
             await self.execute(commit=True)
         result = await self.execute()
         self.assertTrue(result['requires_review'])
+        self.assertEqual(self.file.read_bytes(), self.old)
+
+    async def test_focused_clean_patch_still_requires_independent_audit(self):
+        flags = dict(auto_review=True, expected_tests=['test_new'],
+                     focused_review=True)
+        with self.assertRaises(ToolError):
+            await self.execute(**flags)
+        docker = Mock(image='fixture')
+
+        def verify(command, tree, log, *args, **kwargs):
+            log.write_text('2 passed in 0.1s\n')
+            return 'passed', 0
+
+        docker.run_check.side_effect = verify
+        self.entry['auto_review']['skip_independent'] = True
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer:
+            result = await self.execute(**flags, persistent_review=True)
+        reviewer.assert_not_called()
+        docker.run_check.assert_called_once()
+        self.assertTrue(result['requires_review'])
+        self.assertEqual(result['candidate']['audit'], 'batch')
+        self.assertEqual(result['candidate']['turns'], [])
+
+    async def test_local_type_fix_precedes_review_and_preserves_flash(self):
+        self.new = self.old + (
+            b"\n\ndef test_new():\n    rows = list(parser.typed_rows(path))\n"
+            b"    assert rows == [{'c001': '7'}, {'c001': 'unknown'}]\n"
+        )
+        docker = Mock(image='fixture')
+
+        def verify(command, tree, log, *args, **kwargs):
+            data = (tree / self.file.name).read_text()
+            self.assertTrue(data.startswith(self.new.decode()))
+            self.assertEqual(data.count(' is str'), 2)
+            log.write_text('2 passed in 0.1s\n')
+            return 'passed', 0
+
+        docker.run_check.side_effect = verify
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer:
+            result = await self.execute(auto_review=True, focused_review=True,
+                                        persistent_review=True,
+                                        expected_tests=['test_new'])
+        reviewer.assert_not_called()
+        docker.run_check.assert_called_once()
+        candidate = result['candidate']
+        self.assertEqual(candidate['local_fixes'], {'test_new': 2})
+        self.assertEqual(candidate['issues'], {})
+        self.assertEqual(candidate['audit'], 'batch')
+        self.assertNotEqual(candidate['digest'], result['patch_sha256'])
+        self.assertNotIn(' is str', (self.run / 'changes.patch').read_text())
         self.assertEqual(self.file.read_bytes(), self.old)
 
     async def test_review_verifies_and_audits_without_applying(self):
