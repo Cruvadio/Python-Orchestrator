@@ -107,6 +107,15 @@ async def task_details(call, task_id):
 
 async def run_submission(config_path, task, events, stop):
     async with connect_mcp(config_path) as call:
+        if task.get('routing'):
+            decision = await call(
+                'route_task', repo=task['repo'], files=task['files'],
+                checks=task['checks'], **task['routing'],
+            )
+            if not decision['delegate']:
+                raise ValueError(decision['reason'])
+            task.update(model=decision['model'], routing=decision['routing'])
+            events.put(('route', decision))
         if stop.is_set():
             events.put(('stopped_before_submit', None))
             return
@@ -216,6 +225,8 @@ def status_text(item):
 
 def stage_labels(model=''):
     worker = 'Flash' if 'flash' in model.lower() else 'Модель'
+    if model.startswith('ollama/'):
+        worker = 'Ollama'
     return {
         'preparing': 'Подготовка', 'baseline': 'Базовые тесты',
         'worker': worker, 'checks': 'Итоговые проверки',
@@ -462,7 +473,8 @@ class StatisticsPanel(ttk.Frame):
 
 
 class AutomationPanel(ttk.Frame):
-    models = {'flash': 'Flash', 'pro': 'Pro', 'codex': 'Codex'}
+    models = {'flash': 'Flash', 'pro': 'Pro', 'codex': 'Codex',
+              'auto': 'Auto'}
 
     def __init__(self, parent, path):
         super().__init__(parent, padding=14)
@@ -639,7 +651,7 @@ class OrchestratorWindow:
         editor = ttk.Frame(settings)
         editor.grid(row=1, column=1, sticky='ew', padx=8, pady=10)
         self.provider = ttk.Combobox(
-            editor, values=list(PROVIDERS), state='readonly', width=14,
+            editor, values=[*PROVIDERS, 'ollama'], state='readonly', width=14,
         )
         self.provider.pack(side='left')
         self.provider.bind('<<ComboboxSelected>>', self.change_provider)
@@ -717,7 +729,7 @@ class OrchestratorWindow:
         self.base_ref.trace_add('write', lambda *_: self.reset_files())
         self.refresh_checks()
         manual = ttk.Frame(tabs, padding=10)
-        tabs.add(manual, text='Ручной запуск')
+        tabs.add(manual, text='Запуск')
         form = ttk.Frame(manual)
         form.pack(fill='x')
         form.columnconfigure(1, weight=1)
@@ -725,6 +737,33 @@ class OrchestratorWindow:
         self.model = ttk.Combobox(form, values=self.models, state='readonly')
         self.model.current(0)
         self.model.grid(row=0, column=1, sticky='ew', padx=8)
+        self.mode = ttk.Combobox(
+            form, values=['Вручную', 'Авто', 'Только локально'],
+            state='readonly', width=18,
+        )
+        self.mode.current(0)
+        self.mode.grid(row=0, column=2, sticky='w')
+        ttk.Label(form, text='Тип задачи').grid(row=1, column=0, sticky='w')
+        self.task_kind = ttk.Combobox(
+            form, state='disabled', values=[
+                'unit_test', 'crud', 'null_handling', 'sql', 'small_fix',
+                'refactor', 'traceback_fix', 'integration', 'other',
+            ],
+        )
+        self.task_kind.grid(row=1, column=1, sticky='ew', padx=8, pady=4)
+        self.risk = ttk.Combobox(form, state='disabled', width=18,
+                                 values=['low', 'medium', 'high'])
+        self.risk.grid(row=1, column=2, sticky='w')
+        self.risk.set('Риск')
+        self.complexity = ttk.Combobox(
+            form, state='disabled', width=14,
+            values=['auto', 'small', 'medium', 'large'],
+        )
+        self.complexity.grid(row=1, column=3, sticky='w', padx=4)
+        self.complexity.set('Сложность')
+        self.route_label = ttk.Label(form, text='', wraplength=560)
+        self.route_label.grid(row=2, column=1, columnspan=4, sticky='w')
+        self.mode.bind('<<ComboboxSelected>>', self.change_mode)
         for row, label, name, height in (
             (3, 'Что изменить', 'goal', 3),
             (4, 'Критерии приёмки\nПо одному на строку', 'acceptance', 3),
@@ -1008,6 +1047,9 @@ class OrchestratorWindow:
 
     def refresh_key_status(self):
         provider = self.provider.get()
+        if provider == 'ollama':
+            self.key_status.configure(text='Ollama · ключ не нужен')
+            return
         if provider not in PROVIDERS:
             self.key_status.configure(text='Ключ задаётся в OpenCode')
             return
@@ -1116,6 +1158,15 @@ class OrchestratorWindow:
         initial = self.chosen_files or repository.get('worker_files') or []
         FileSelectionDialog(self.root, base, files, initial, apply_selection)
 
+    def change_mode(self, _event=None):
+        manual = self.mode.current() == 0
+        self.model.configure(state='readonly' if manual else 'disabled')
+        for field in (self.task_kind, self.risk, self.complexity):
+            field.configure(state='disabled' if manual else 'readonly')
+        self.route_label.configure(text='' if manual else (
+            'Только для задач с известным решением. '
+            'Авто допускает облако по правилам репозитория.'))
+
     def start(self):
         task = {
             'repo': self.repo.get(), 'base_ref': self.base.get().strip(),
@@ -1133,6 +1184,21 @@ class OrchestratorWindow:
         task['baseline'] = self.baseline.get()
         if self.chosen_files:
             task.update(files=self.chosen_files, base_ref=self.chosen_ref)
+        if self.mode.current() != 0:
+            if any(field.current() < 0 for field in (
+                    self.task_kind, self.risk, self.complexity)):
+                self.status.configure(text='Выбери тип, риск и сложность')
+                return
+            entry = self.repositories[task['repo']]
+            task.setdefault('files', entry.get('worker_files') or [])
+            task['routing'] = dict(
+                task_type=self.task_kind.get(),
+                complexity=self.complexity.get(),
+                risk=self.risk.get(), has_tests=True,
+                requires_investigation=False,
+                local_only=self.mode.current() == 2,
+            )
+            task['baseline'] = True
         self.submit.configure(state='disabled')
         self.stop_requested = Event()
         self.active_model = task['model']
@@ -1300,6 +1366,10 @@ class OrchestratorWindow:
                             self.statistics.render(data)
                         else:
                             self.replace(self.statistics.details, data)
+                elif event == 'route':
+                    self.active_model = value['model']
+                    self.route_label.configure(
+                        text=f"{self.active_model} · {value['reason']}")
                 elif event == 'job':
                     if not self.stop_requested.is_set():
                         self.status.configure(text=f'В очереди  ·  {value}')

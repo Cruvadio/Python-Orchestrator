@@ -1,8 +1,9 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -65,22 +66,51 @@ class DockerIsolation:
 
     def run_worker(self, worktree, files, prompt, model, key, policy, run_dir,
                    events, errors, limit, env, cancelled):
+        args = (worktree, files, prompt, model, key, policy, run_dir,
+                events, errors, limit, env, cancelled)
+        if not model.startswith('ollama/'):
+            return self._run_worker(*args)
+        from orchestrator_router import ollama_available
+        lock = Path(gettempdir()) / 'python-orchestrator-ollama-11434.lock'
+        with lock.open('a+b') as handle:
+            while not cancelled():
+                try:
+                    if os.name == 'nt':
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (PermissionError, BlockingIOError):
+                    sleep(0.25)
+            if cancelled():
+                return 'cancelled', None
+            if not ollama_available(model):
+                raise ValueError('Local model no longer available')
+            return self._run_worker(*args)
+
+    def _run_worker(self, worktree, files, prompt, model, key, policy, run_dir,
+                    events, errors, limit, env, cancelled):
         if not files:
             raise ValueError('Docker isolation requires explicit worker files')
         provider, separator, upstream = model.partition('/')
-        if provider != 'proxyapi' or not separator or not upstream:
-            raise ValueError('Docker isolation currently supports ProxyAPI')
-        if not key:
+        local = provider == 'ollama'
+        if (provider not in ('proxyapi', 'ollama')
+                or not separator or not upstream):
+            raise ValueError('Docker requires ProxyAPI or Ollama')
+        if not local and not key:
             raise ValueError('ProxyAPI API key is missing')
         name = f'orchestrator-worker-{uuid4().hex}'
         broker = name + '-broker'
         volume = name + '-relay'
         self.docker('volume', 'create', volume)
-        usage_log = events.with_name(events.stem + '-proxyapi.jsonl')
+        usage_log = events.with_name(events.stem + f'-{provider}.jsonl')
         broker_log = events.with_name(events.stem + '-broker.stderr.log')
         config = dict(policy, model=model, providers={
             provider: {
-                'name': 'ProxyAPI',
+                'name': 'Ollama' if local else 'ProxyAPI',
                 'package': '@opencode/ai/providers/openai-compatible',
                 'settings': {
                     'baseURL': 'http://127.0.0.1:8765/v1',
@@ -105,12 +135,12 @@ class DockerIsolation:
                 mount = f'type=volume,source={volume},target=/relay'
                 extra_mount = []
                 budget = []
-                if hasattr(self, 'remaining'):
+                if local or hasattr(self, 'remaining'):
                     script = Path(__file__).parent / 'isolation' / 'relay.py'
                     extra_mount = ['--mount', self.bind(
                         script, '/opt/orchestrator/relay.py', readonly=True,
                     )]
-                    budget = [str(self.remaining)]
+                    budget = ['ollama'] if local else [str(self.remaining)]
                 args = [
                     *self.container(broker, 'bridge'), '--user', '0:0',
                     '-i', '--mount', mount, *extra_mount, self.image, 'python',
@@ -124,14 +154,15 @@ class DockerIsolation:
                             stderr=stderr,
                         )
                 try:
-                    relay.stdin.write(key.encode('utf-8') + b'\n')
-                    relay.stdin.flush()
+                    if not local:
+                        relay.stdin.write(key.encode('utf-8') + b'\n')
+                        relay.stdin.flush()
                     deadline = monotonic() + 15
                     while usage_log.stat().st_size == 0:
                         if cancelled():
                             return 'cancelled', None
                         if relay.poll() is not None or monotonic() >= deadline:
-                            raise ValueError('ProxyAPI broker failed to start')
+                            raise ValueError('Model broker failed to start')
                         sleep(0.1)
                     args = [
                         *self.container(name, 'none'), '--mount',

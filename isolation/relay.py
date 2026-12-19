@@ -1,8 +1,8 @@
-"""Transport across a Unix socket to an explicit ProxyAPI route."""
+"""Transport across a Unix socket to one pinned model and endpoint."""
 
 import argparse
 from decimal import Decimal
-from http.client import HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -70,21 +70,28 @@ class Request(BaseHTTPRequestHandler):
         data['max_tokens'] = min(requested, MAX_OUTPUT)
         if data.get('stream'):
             data['stream_options'] = {'include_usage': True}
-        connection = HTTPSConnection(HOST, timeout=180)
+        local = getattr(self.server, 'ollama', False)
+        if local:
+            connection = HTTPConnection('host.docker.internal', 11434,
+                                        timeout=180)
+            headers = {'Content-Type': 'application/json'}
+        else:
+            connection = HTTPSConnection(HOST, timeout=180)
+            headers = {
+                'Authorization': f'Bearer {self.server.key}',
+                'Content-Type': 'application/json',
+                'X-Log-Orchestrator-Run': self.server.run_id,
+            }
         if self.server.remaining is not None:
             print('REQUEST_STARTED', flush=True)
             self.previous_balance = self.server.remaining
             self.server.remaining = Decimal(0)
         try:
-            connection.request('POST', ENDPOINT, json.dumps(data), {
-                'Authorization': f'Bearer {self.server.key}',
-                'Content-Type': 'application/json',
-                'X-Log-Orchestrator-Run': self.server.run_id,
-            })
+            connection.request('POST', ENDPOINT, json.dumps(data), headers)
             response = connection.getresponse()
         except (OSError, ValueError):
             connection.close()
-            self.send_error(502, 'ProxyAPI connection failed')
+            self.send_error(502, 'Model connection failed')
             return
         try:
             self.send_response(response.status)
@@ -175,10 +182,12 @@ def main():
         server.model = model
         server.run_id = run_id
         server.calls = 0
-        server.remaining = Decimal(budget[0]) if budget else None
+        server.ollama = budget == ['ollama']
+        server.remaining = (Decimal(budget[0])
+                            if budget and not server.ollama else None)
         server.quota = Lock()
-        server.key = sys.stdin.readline().strip()
-        if not server.key:
+        server.key = '' if server.ollama else sys.stdin.readline().strip()
+        if not server.ollama and not server.key:
             raise SystemExit('ProxyAPI key missing')
         print('READY', flush=True)
         server.serve_forever()

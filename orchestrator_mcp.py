@@ -24,7 +24,6 @@ from orchestrator import (
     PROXYAPI_SERVICE,
     RunControl,
     automation,
-    budget_available,
     check_digest,
     check_field,
     config_path,
@@ -44,7 +43,10 @@ from orchestrator import (
     tail,
 )
 from orchestrator_context import discover, page, relevant, summary
-from orchestrator_batch import batch, estimate, pro_review, template
+from orchestrator_batch import batch, pro_review, template
+from orchestrator_router import (
+    SENSITIVE_PATH, assess_route, cloud_allowed, tier_model,
+)
 from orchestrator_plan import decompose
 from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
@@ -100,7 +102,7 @@ def run_job(folder, config):
             assessment = Assessment(**task['route']['routing'])
             current = assess_route(
                 settings, task['repo'], assessment,
-                repository['worker_files'], task['checks'],
+                repository['worker_files'], task['checks'], config_path=config,
             )
             if (not current['delegate']
                     or dict(current, estimate=None)
@@ -199,6 +201,7 @@ class Assessment(BaseModel):
     requires_investigation: bool
     pro_review: bool = False
     flash_only: bool = False
+    local_only: bool = False
     batch_size: int = Field(default=1, ge=1, le=10)
 
 
@@ -208,116 +211,6 @@ class BatchItem(BaseModel):
     goal: str
 
 
-SIMPLE_TASKS = {'unit_test', 'crud', 'null_handling', 'sql', 'small_fix'}
-MEDIUM_TASKS = {'refactor', 'traceback_fix', 'integration'}
-SENSITIVE_PATH = re.compile(
-    r'(^|[/_.-])(auth|authorization|permissions?|secrets?|credentials?|'
-    r'passwords?|tokens?|id_rsa|id_ed25519|prod|production)([/_.-]|$)'
-    r'|\.(pem|key|p12|pfx|kdbx)$', re.I,
-)
-
-
-def tier_model(settings, tier):
-    for model in configured_models(settings):
-        if re.fullmatch(
-            rf'proxyapi/deepseek/deepseek-(?:v[0-9.]+-)?{tier}(?:-\d+)?',
-            model, re.I,
-        ):
-            return model
-    return None
-
-
-def assess_route(settings, repo, assessment, files, checks, files_count=None,
-                 config_path=None):
-    def local(reason):
-        return {'delegate': False, 'model': None, 'reason': reason,
-                'max_attempts': 0}
-
-    entry = configured_repositories(settings).get(repo)
-    if not entry:
-        return local('Репозиторий не зарегистрирован.')
-    rules = automation(settings, entry)
-    if not automation(settings)['enabled'] or not rules['enabled']:
-        return local('Автоматическое делегирование выключено.')
-    if (entry.get('isolation') or {}).get('backend') != 'docker':
-        return local('Для автоматического делегирования нужен Docker.')
-    if assessment.requires_investigation:
-        return local('Сначала нужно исследовать причину проблемы.')
-    if assessment.risk == 'high' or assessment.complexity == 'large':
-        return local('Высокий риск или сложность требуют участия Codex.')
-    kind = assessment.task_type
-    if kind not in SIMPLE_TASKS | MEDIUM_TASKS:
-        return local('Этот тип задачи остаётся у Codex.')
-    available = entry.get('container_checks', {})
-    selected = list(available) if checks is None else checks
-    if not assessment.has_tests or not selected or any(
-        not available.get(name) for name in selected
-    ):
-        return local('Нет подходящих зарегистрированных проверок.')
-    allowed = entry.get('worker_files') or []
-    scope = allowed if files is None else files
-    if not scope or set(scope) - set(allowed):
-        return local('Нужны явно разрешённые файлы репозитория.')
-    if any(not safe_worker_path(f) or SENSITIVE_PATH.search(f) for f in scope):
-        return local('Выбран чувствительный или недопустимый путь.')
-    count = len(set(scope))
-    if files_count is not None:
-        if files_count < 1 or files_count > count:
-            return local('Количество файлов выходит за разрешённые границы.')
-        if files is not None and files_count != count:
-            return local('Количество файлов расходится со списком.')
-        count = files_count
-    if count > rules['medium_files']:
-        return local('Превышено ограничение на число файлов.')
-    medium = (
-        kind in MEDIUM_TASKS or assessment.complexity == 'medium'
-        or assessment.risk == 'medium' or count > rules['simple_files']
-    )
-    tier = rules['medium' if medium else 'simple']
-    if tier == 'codex':
-        return local('По настройкам задачу выполняет Codex.')
-    model = tier_model(settings, tier)
-    if not model:
-        return local(f'Модель {tier.title()} отсутствует в настройках.')
-    if assessment.flash_only and (tier != 'flash' or assessment.pro_review):
-        return local('Разрешена только Flash.')
-    if assessment.pro_review and not tier_model(settings, 'pro'):
-        return local('Для предварительного ревью не настроена Pro.')
-    cost = {}
-    if config_path:
-        ledger = config_path.with_suffix('.budget.json')
-        records = read_object(ledger) if ledger.exists() else {}
-        available_rub = budget_available(records, settings, repo)
-        if not available_rub:
-            return local('Бюджет исчерпан или зарезервирован.')
-        root = settings.get('runs_dir', '.orchestrator/runs')
-        runs = config_path.parent / Path(root).expanduser()
-        cost = estimate(runs, repo, model, kind, config_path,
-                        assessment.batch_size)
-        saving = cost['codex_savings_percent']
-        if cost['pairs'] >= 5 and saving is not None and saving <= 0:
-            return dict(local('На сопоставимых задачах нет экономии Codex.'),
-                        estimate=cost)
-        projected = cost['worker_rub'] or 0
-        if assessment.pro_review:
-            projected += cost['pro_rub'] or 0
-        if projected > available_rub:
-            return dict(local('Прогноз расходов превышает доступный бюджет.'),
-                        estimate=cost)
-    retry = None
-    if (rules['escalate'] and tier == 'flash' and rules['attempts'] > 1
-            and not assessment.flash_only):
-        retry = tier_model(settings, 'pro')
-    return {
-        'delegate': True, 'model': model, 'max_attempts': rules['attempts'],
-        'retry_model': retry, 'estimate': cost,
-        'reason': (
-            f'{tier.title()} · {kind}, файлов {count}, '
-            f'сложность {assessment.complexity}, '
-            f'риск {assessment.risk}, проверок {len(selected)}'
-        ),
-        'routing': assessment.model_dump(),
-    }
 
 
 def create_server(config, jobs, *, allow_file_selection=False,
@@ -429,8 +322,12 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 'checks': list(entry.get(check_field(entry), {})),
                 'files': entry.get('worker_files'),
                 'isolation': 'docker' if isolated else 'host',
-                'models': [model for model in models
-                           if not isolated or model.startswith('proxyapi/')],
+                'allow_cloud': cloud_allowed(settings, entry),
+                'models': [m for m in models if (
+                    (isolated and m.startswith('ollama/')) or
+                    (cloud_allowed(settings, entry)
+                     and not m.startswith('ollama/')
+                     and (not isolated or m.startswith('proxyapi/'))))],
             }
         return {
             'default_model': models[0], 'models': models,
@@ -564,7 +461,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                    checks: list[str] | None = None,
                    files_count: int | None = None,
                    pro_review: bool = False, batch_size: int = 1,
-                   flash_only: bool = False) -> dict:
+                   flash_only: bool = False, local_only: bool = False) -> dict:
         """Local preview only. Use unit_test, crud, null_handling, sql,
         small_fix, refactor, traceback_fix or integration. Other types stay
         with Codex. Prefer exact files. Count alone is an estimate.
@@ -573,7 +470,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             task_type=task_type, complexity=complexity, risk=risk,
             has_tests=has_tests, requires_investigation=requires_investigation,
             pro_review=pro_review, batch_size=batch_size,
-            flash_only=flash_only,
+            flash_only=flash_only, local_only=local_only,
         )
         return assess_route(read_object(config), repo, assessment,
                             files, checks, files_count, config)
@@ -623,9 +520,14 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Select a model configured for this orchestrator.')
         worker_files = repository.get('worker_files')
         selected_model = model or models[0]
+        if selected_model.startswith('ollama/'):
+            if not repository.get('isolation'):
+                raise ToolError('Ollama requires Docker')
+        elif not cloud_allowed(settings, repository):
+            raise ToolError('Cloud execution disabled')
         if repository.get('isolation') is not None:
-            if not selected_model.startswith('proxyapi/'):
-                raise ToolError('Docker requires a ProxyAPI model.')
+            if not selected_model.startswith(('proxyapi/', 'ollama/')):
+                raise ToolError('Docker requires ProxyAPI or Ollama.')
             if not (worker_files or files):
                 raise ToolError('Set allowed files in the local GUI.')
         if files is not None:
@@ -715,11 +617,15 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Report ID mismatch')
         return folder, report
 
-    def reviewer(repo):
+    def reviewer(repo, *reports):
         settings = read_object(config)
         entry = configured_repositories(settings).get(repo)
         if not entry:
             raise ToolError('Unknown repository')
+        if reports and (not cloud_allowed(settings, entry) or any(
+                (r.get('route') or {}).get('routing', {}).get('local_only')
+                for r in reports)):
+            raise ToolError('Cloud review disabled')
         root = review_root or jobs / '.reviewers'
         path = config_path(entry['path'], config.parent, repo)
         options = settings.get('reviewer', {})
@@ -763,7 +669,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Review the exact patch first')
         with locked_config(config):
             request = test_review_input(config, folder, report, expected_tests)
-            manager = reviewer(report['repo'])
+            manager = reviewer(report['repo'], report)
         result = manager.run([report['id'], patch_sha256], request['prompt'],
                              request['schema'])
         changes = {k: v for k, v in result.pop('answer').items() if v.strip()}
@@ -792,7 +698,11 @@ def create_server(config, jobs, *, allow_file_selection=False,
         routing = (report.get('route') or {}).get('routing', {})
         if not authorized or not routing.get('pro_review'):
             raise ToolError('Pro review was not authorized')
-        model = tier_model(read_object(config), 'pro')
+        settings = read_object(config)
+        entry = configured_repositories(settings).get(report['repo'])
+        if not entry or not cloud_allowed(settings, entry):
+            raise ToolError('Cloud execution disabled')
+        model = tier_model(settings, 'pro')
         if not model:
             raise ToolError('Pro model missing')
         with locked_config(folder / 'pro-review.json'):
@@ -826,7 +736,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         if report['patch_sha256'] != patch_sha256:
             raise ToolError('Review the exact patch first')
         return verify(config, folder, report, expected_tests,
-                      reviewer(report['repo']), review_retries,
+                      reviewer(report['repo'], report), review_retries,
                       feedback=feedback, failed_digest=failed_digest)
 
     @mcp.tool
@@ -835,7 +745,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         if not authorized or not 1 <= len(candidates) <= 10:
             raise ToolError('Authorize 1-10 candidates')
         tasks = [(*finished(k), v) for k, v in sorted(candidates.items())]
-        manager = reviewer(tasks[0][1]['repo'])
+        manager = reviewer(tasks[0][1]['repo'], *(t[1] for t in tasks))
         return batch_audit(config, tasks, manager.folder / 'audits',
                            manager.model)
 
@@ -852,7 +762,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         contract_signature: bool = False, contract_types: bool = False,
         focused_review: bool = False,
     ) -> dict:
-        """Run one Flash task. Writes require opt-in. Do not retry on timeout.
+        """Run Flash or local_only Ollama. Do not retry on timeout.
 
         For automatic review specify exact new pytest names. On uncertainty
         use the returned task_id for manual review. No push or Pro calls.
@@ -880,7 +790,14 @@ def create_server(config, jobs, *, allow_file_selection=False,
                             or len(set(expected_tests)) != routing.batch_size
                             or len(expected_tests) != routing.batch_size):
             raise ToolError('Specify one distinct test name per item')
-        routing = routing.model_copy(update={'flash_only': True})
+        settings = read_object(config)
+        entry = configured_repositories(settings).get(repo, {})
+        if routing.local_only or not cloud_allowed(settings, entry):
+            if persistent_review:
+                raise ToolError('Cloud review disabled')
+            routing = routing.model_copy(update={'local_only': True})
+        else:
+            routing = routing.model_copy(update={'flash_only': True})
         draft = prepare_task(repo, goal, acceptance, files, checks, routing,
                              base_ref)
         if not draft['delegate']:
@@ -923,7 +840,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 try:
                     candidate = await asyncio.to_thread(
                         verify, config, folder, report, expected_tests,
-                        reviewer(repo), review_retries,
+                        reviewer(repo, report), review_retries,
                     )
                     result.update(candidate=candidate, requires_review=(
                         candidate['audit'] != 'local'))

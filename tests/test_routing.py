@@ -3,9 +3,10 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastmcp import Client
+from orchestrator_router import cli_route, ollama_available
 
 from orchestrator_mcp import create_server, run_job
 from orchestrator import (
@@ -15,6 +16,7 @@ from orchestrator import (
 
 FLASH = 'proxyapi/deepseek/deepseek-v4.1-flash-1214'
 PRO = 'proxyapi/deepseek/deepseek-v4-pro-0813'
+LOCAL = 'ollama/qwen3:8b'
 
 
 class RoutingTest(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +53,83 @@ class RoutingTest(unittest.IsolatedAsyncioTestCase):
             'route_task', dict(self.inputs, **overrides),
         )
         return result.data
+
+    async def test_auto_and_local_only(self):
+        self.repo['automation'] = dict(simple='auto', medium='auto')
+        self.config['additional_models'].append(LOCAL)
+        self.save()
+        async with self.client:
+            with patch('orchestrator_router.ollama_available') as probe:
+                probe.return_value = True
+                decision = await self.route()
+                self.assertEqual(decision['model'], LOCAL)
+                self.assertIsNone(decision['retry_model'])
+                task = dict(repo='fixture', files=self.files[:1],
+                            checks=['unit'], routing=decision['routing'])
+                self.assertEqual(cli_route(self.config, self.settings, task),
+                                 decision)
+                self.assertEqual((await self.route(risk='medium'))['model'],
+                                 PRO)
+                self.assertFalse((await self.route(risk='high'))['delegate'])
+                flash = await self.route(flash_only=True)
+                self.assertEqual(flash['model'], FLASH)
+                self.assertIsNone(flash['retry_model'])
+                probe.return_value = False
+                self.assertEqual((await self.route())['model'], FLASH)
+                self.assertFalse((await self.route(local_only=True))
+                                 ['delegate'])
+                self.config['allow_cloud'] = False
+                self.repo['allow_cloud'] = True
+                self.save()
+                self.assertFalse((await self.route())['delegate'])
+                self.assertFalse((await self.route(risk='medium'))['delegate'])
+
+    async def test_history_is_per_task_and_model(self):
+        self.repo['automation'] = dict(simple='auto')
+        self.config['additional_models'].append(LOCAL)
+        self.save()
+        root = self.root / '.orchestrator/runs'
+        async with self.client:
+            with patch('orchestrator_router.ollama_available',
+                       return_value=True):
+                for i in range(5):
+                    folder = root / f'orchestrator-{i}'
+                    folder.mkdir(parents=True)
+                    row = dict(repo='fixture', status='no_changes',
+                               route=dict(routing=dict(task_type='unit_test')),
+                               attempts=[dict(model=LOCAL, worker='passed',
+                                              checks=[dict(status='passed')])])
+                    (folder / 'report.json').write_text(json.dumps(row))
+                    expected = FLASH if i == 4 else LOCAL
+                    self.assertEqual((await self.route())['model'], expected)
+                other = await self.route(task_type='small_fix')
+                self.assertEqual(other['model'], LOCAL)
+
+    def test_remote_weights_rejected(self):
+        with patch('orchestrator_router.HTTPConnection') as conn:
+            reply = conn.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.side_effect = [
+                b'{"models":[{"name":"qwen3:8b"}]}',
+                b'{"capabilities":["tools"],"remote_host":"external"}',
+            ]
+            self.assertFalse(ollama_available(LOCAL))
+            self.assertFalse(ollama_available('ollama/foo:cloud'))
+
+    def test_local_relay_sends_no_key(self):
+        # Docker types are unavailable in Windows Python.
+        with patch('socketserver.UnixStreamServer', object, create=True):
+            from isolation.relay import Request
+        request = MagicMock()
+        request.server.calls = 0
+        request.server.remaining = None
+        request.server.ollama = True
+        with patch('isolation.relay.HTTPConnection') as conn:
+            Request.forward_request(request, dict(model='qwen3:8b'))
+            conn.assert_called_once_with('host.docker.internal', 11434,
+                                         timeout=180)
+            headers = conn.return_value.request.call_args.args[-1]
+            self.assertEqual(headers, {'Content-Type': 'application/json'})
 
     async def test_decisions_without_execution(self):
         async with self.client:

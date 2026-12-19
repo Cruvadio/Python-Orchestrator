@@ -59,8 +59,8 @@ def automation(config, entry=None):
                 or value <= 0):
             raise ValueError('Бюджет и курс должны быть больше нуля.')
     for key in ('simple', 'medium'):
-        if rules[key] not in ('flash', 'pro', 'codex'):
-            raise ValueError('Выбери Flash, Pro или Codex.')
+        if rules[key] not in ('flash', 'pro', 'codex', 'auto'):
+            raise ValueError('Выбери Auto, Flash, Pro или Codex.')
     return rules
 
 
@@ -247,6 +247,8 @@ def provider_environment(names):
 
 
 def model_environment(config, model, names):
+    if model.startswith('ollama/'):
+        return {}
     provider = model.partition('/')[0]
     if provider not in PROVIDERS:
         return provider_environment(names)
@@ -725,12 +727,12 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             'worker': status, 'exit_code': code, 'model': model,
             'events': events.name, 'stderr': errors.name, 'checks': [],
         }
-        if isolation:
+        if isolation and not model.startswith('ollama/'):
             attempt['proxyapi_usage'] = events.stem + '-proxyapi.jsonl'
         report['attempts'].append(attempt)
         if status == 'cancelled' or control.cancelled():
             return 'cancelled'
-        if route:
+        if route and not model.startswith('ollama/'):
             spent, unknown, stopped = task_charges(run_dir)
             isolation.remaining = Decimal(report['reserved_rub']) - spent
             if unknown:
@@ -784,7 +786,8 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
                     }
                 break
         if number < attempts:
-            if route and isolation.remaining <= 0:
+            if (route and not model.startswith('ollama/')
+                    and isolation.remaining <= 0):
                 return 'budget_exhausted'
             prompt = retry_prompt(
                 initial, results, run_dir, include_output=isolation is None,
@@ -820,6 +823,18 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
     if not isinstance(repo_config, dict):
         raise ValueError('Repository configuration must be an object')
     parent = settings_path.parent
+    from orchestrator_router import cli_route, cloud_allowed, ollama_available
+    decision = task.get('route') if repository is not None else None
+    if repository is None and 'routing' in task:
+        decision = cli_route(config, settings_path, task)
+        if not decision['delegate']:
+            raise ValueError(decision['reason'])
+        if task.get('model', decision['model']) != decision['model']:
+            raise ValueError('Requested model differs from automatic route')
+        task['model'] = decision['model']
+        task.setdefault('baseline', True)
+        if 'files' in task:
+            repo_config = dict(repo_config, worker_files=task['files'])
     if (
         repository is not None
         and isinstance(current, dict)
@@ -871,6 +886,14 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
     model = required_text(task.get('model', models[0]), 'task model')
     if model not in models:
         raise ValueError('Task model is not configured for this orchestrator')
+    local_model = model.startswith('ollama/')
+    if local_model and (not isolation or not ollama_available(model)):
+        raise ValueError('Ollama requires Docker and local tools support')
+    if not local_model and not cloud_allowed(config, current or {}):
+        raise ValueError('Cloud execution disabled')
+    if decision and (decision['model'] != model or (
+            local_model and decision.get('retry_model'))):
+        raise ValueError('Invalid pinned route')
     provider_names = strings(
         config.get('provider_env_vars', ['DEEPSEEK_API_KEY']),
         'provider_env_vars',
@@ -949,8 +972,11 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                 env=env)
             created = True
             report['worktree'] = str(worktree)
-            if task.get('route') and repository is not None and isolation:
-                report['route'] = task['route']
+            if decision and isolation:
+                report['route'] = decision
+            if local_model:
+                report.update(cost_rub=0, cost_incomplete=False)
+            elif decision and isolation:
                 reserved = update_budget(settings_path, repo_name, run_id)
                 report['reserved_rub'] = str(reserved)
                 isolation.remaining = reserved
@@ -961,7 +987,7 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                     report, env, credentials, policy, control, isolation,
                 )
             finally:
-                if report.get('route'):
+                if report.get('route') and not local_model:
                     spent, unknown, _ = task_charges(run_dir)
                     report['cost_rub'] = float(spent)
                     report['cost_incomplete'] = unknown
@@ -996,8 +1022,19 @@ def main(argv=None):
     run = commands.add_parser('run', help='Delegate one task to OpenCode')
     run.add_argument('task', type=Path)
     run.add_argument('--config', type=Path, default=Path('orchestrator.json'))
+    route = commands.add_parser('route', help='Preview routing without a run')
+    route.add_argument('task', type=Path)
+    route.add_argument('--config', type=Path,
+                       default=Path('orchestrator.json'))
     args = parser.parse_args(argv)
     try:
+        if args.command == 'route':
+            from orchestrator_router import cli_route
+            result = cli_route(read_object(args.config), args.config.resolve(),
+                               read_object(args.task))
+            print(json.dumps(result, ensure_ascii=not sys.stdout.isatty(),
+                             indent=2))
+            return 0 if result['delegate'] else 1
         run_dir, report = run_task(args.task, args.config.resolve())
         report_path = run_dir / 'report.json'
         report_path.write_text(
