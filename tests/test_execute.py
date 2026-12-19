@@ -134,6 +134,43 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'Contract changed'):
             contract(self.repo, self.git('rev-parse', 'HEAD'), *args)
 
+    async def test_signature_and_type_permissions_are_independent(self):
+        source = self.repo / 'api.py'
+        source.write_text("def analyze(*, sheet: str = 'internal') -> int:\n"
+                          "    return 1\n")
+        self.git('add', 'api.py')
+        self.git('commit', '-m', 'API')
+        self.base = self.git('rev-parse', 'HEAD')
+        profile = dict(source='api.py', target=self.file.name,
+                       function='analyze')
+        self.entry['contracts'] = {'excel': profile}
+        flags = dict(contract_name='excel', contract_signature=True)
+        with self.assertRaises(ToolError):
+            await self.execute(**flags)
+        profile['parameters'] = ['sheet']
+        with self.assertRaises(ToolError):
+            await self.execute(**flags, contract_types=True)
+        self.assertFalse((self.run / 'report.json').exists())
+        profile['types'] = True
+        result = await self.execute(**flags, contract_types=True)
+        self.assertFalse(result['contract']['cached'])
+        report = read_object(self.run / 'report.json')
+        self.assertEqual(report['goal'], self.params['goal'] +
+                         '\n\nSignature: analyze(*, sheet: str=...) -> int')
+        args = (self.repo, self.base, [self.file.name], profile, None,
+                self.config.parent / 'contract-cache')
+        hint, evidence = contract(*args, signature=True)
+        self.assertFalse(evidence['cached'])
+        self.assertEqual(hint, 'Signature: analyze(*, sheet=...)')
+        with patch('orchestrator_contracts.read_blob') as read:
+            hint, evidence = contract(*args, signature=True, typed=True)
+            self.assertTrue(evidence['cached'])
+            read.assert_not_called()
+        self.assertNotIn('internal', hint)
+        profile['types'] = False
+        with self.assertRaises(ValueError):
+            contract(*args, signature=True, typed=True)
+
     def test_contract_rejects_ambiguous_returns(self):
         for body in ("return {**data}", "return {key: 1}",
                      "return {'x': 1, 'x': 2}", "return dict(x=1)",

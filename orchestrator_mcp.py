@@ -848,6 +848,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         persistent_review: bool = False, review_retries: int = 0,
         contract_name: str | None = None,
         contract_keys: list[str] | None = None,
+        contract_signature: bool = False, contract_types: bool = False,
     ) -> dict:
         """Run one Flash task. Writes require opt-in. Do not retry on timeout.
 
@@ -855,8 +856,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         use the returned task_id for manual review. No push or Pro calls.
         persistent_review=true authorizes Codex quota for review and up to
         review_retries corrections. It never writes to the main checkout.
-        Set contract_name and contract_keys together only when sharing the
-        configured function name and those return keys is authorized.
+        Set contract_name with contract_keys and/or contract_signature only
+        when authorized. contract_types adds approved static type hints.
         """
         if (not 0 <= review_retries <= 2
                 or review_retries and not persistent_review
@@ -883,7 +884,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         args = draft['submission']
         args['routing'] = routing
         evidence = None
-        if contract_name is not None or contract_keys is not None:
+        if (contract_name is not None or contract_keys is not None
+                or contract_signature or contract_types):
             _, entry, path, base, _ = scope(repo, args['base_ref'], files)
             profiles = (entry.get('contracts', {}) if contract_profiles is None
                         else contract_profiles.get(repo, {}))
@@ -891,7 +893,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 raise ToolError('Unknown local contract')
             hint, evidence = contract(
                 path, base, files, profiles[contract_name], contract_keys,
-                jobs.parent / 'contract-cache',
+                jobs.parent / 'contract-cache', signature=contract_signature,
+                typed=contract_types,
             )
             args['goal'] += '\n\n' + hint
         job = submit(**args)
