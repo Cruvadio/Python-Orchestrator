@@ -81,7 +81,30 @@ def inspect_patch(repo, base, allowed, patch, env):
     return files
 
 
-def test_review_input(config, folder, report, names):
+def appended_tests(before, after, names):
+    """Relocate plain top-level insertions only if the rest is identical."""
+    if after.startswith(before):
+        return after
+    lines = after.splitlines(keepends=True)
+    functions = [n for n in ast.parse(after).body
+                 if isinstance(n, ast.FunctionDef) and n.name in names]
+    if (len(functions) != len(names)
+            or {n.name for n in functions} != set(names)
+            or any(n.decorator_list for n in functions)):
+        raise ValueError('Unexpected inserted functions')
+    parts = []
+    for fn in reversed(functions):
+        start, end = fn.lineno - 1, fn.end_lineno
+        parts.append(''.join(lines[start:end]))
+        if lines[end:end + 2] == ['\n', '\n']:
+            end += 2
+        del lines[start:end]
+    if ''.join(lines) != before:
+        raise ValueError('Review changes to existing tests separately')
+    return before + '\n\n' + '\n\n'.join(reversed(parts))
+
+
+def test_review_input(config, folder, report, names, *, relocate=False):
     """Derive review input from the archived diff in a private index."""
     repo, entry = target(config, report)
     allowed = set(entry.get('worker_files') or [])
@@ -105,6 +128,8 @@ def test_review_input(config, folder, report, names):
             raise ValueError('Expected a pytest module')
         before = git(repo, 'show', base + ':' + name, env=private).decode()
         after = git(repo, 'show', ':' + name, env=private).decode()
+    if relocate:
+        after = appended_tests(before, after, names)
     if not after.startswith(before):
         raise ValueError('Review changes to existing tests separately')
     return review_request(

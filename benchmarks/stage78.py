@@ -21,7 +21,8 @@ from orchestrator_mcp import create_server
 OUT = ROOT / 'benchmark-getbi-excel-stage78'
 
 
-async def flash_batch(out, cases=CASES, *, review_root=None):
+async def flash_batch(out, cases=CASES, *, review_root=None,
+                      profiles=None, contract_args=None):
     draft = read_object(out / 'codex/draft.json')
     if (draft['files'] != [TARGET] or draft['repo'] != REPO
             or draft['base_ref'] != BASE or draft['model'] != MODEL
@@ -31,7 +32,7 @@ async def flash_batch(out, cases=CASES, *, review_root=None):
     folder.mkdir(exist_ok=True)
     checkpoint = folder / 'execute.json'
     server = create_server(CONFIG, CONFIG.parent / '.orchestrator/mcp-jobs',
-                           review_root=review_root)
+                           review_root=review_root, contract_profiles=profiles)
     async with Client(server) as client:
         async def call(name, **args):
             return (await client.call_tool(name, args)).data
@@ -47,6 +48,7 @@ async def flash_batch(out, cases=CASES, *, review_root=None):
                 raise ValueError('Unexpected routing')
             (folder / 'submitted').touch(exist_ok=False)
             result = await call('execute_task', **draft, auto_review=True,
+                                **(contract_args or {}),
                                 persistent_review=review_root is not None,
                                 review_retries=2 if review_root else 0,
                                 expected_tests=[c['test'] for c in cases])

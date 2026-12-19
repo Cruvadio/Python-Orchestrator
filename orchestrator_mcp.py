@@ -50,6 +50,7 @@ from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_sessions import Reviewer
 from orchestrator_audit import batch_audit, verified_dir, verify
+from orchestrator_contracts import contract
 from orchestrator_review import (
     cleanup, commit_applied, review, target, test_review_input,
 )
@@ -320,7 +321,7 @@ def assess_route(settings, repo, assessment, files, checks, files_count=None,
 
 
 def create_server(config, jobs, *, allow_file_selection=False,
-                  review_root=None):
+                  review_root=None, contract_profiles=None):
     settings = read_object(config)
     configured_repositories(settings)
     configured_models(settings)
@@ -845,6 +846,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         expected_tests: list[str] | None = None, apply: bool = False,
         commit: bool = False, message: str | None = None,
         persistent_review: bool = False, review_retries: int = 0,
+        contract_name: str | None = None,
+        contract_keys: list[str] | None = None,
     ) -> dict:
         """Run one Flash task. Writes require opt-in. Do not retry on timeout.
 
@@ -852,6 +855,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         use the returned task_id for manual review. No push or Pro calls.
         persistent_review=true authorizes Codex quota for review and up to
         review_retries corrections. It never writes to the main checkout.
+        Set contract_name and contract_keys together only when sharing the
+        configured function name and those return keys is authorized.
         """
         if (not 0 <= review_retries <= 2
                 or review_retries and not persistent_review
@@ -877,6 +882,18 @@ def create_server(config, jobs, *, allow_file_selection=False,
             return dict(draft, status='local', requires_review=True)
         args = draft['submission']
         args['routing'] = routing
+        evidence = None
+        if contract_name is not None or contract_keys is not None:
+            _, entry, path, base, _ = scope(repo, args['base_ref'], files)
+            profiles = (entry.get('contracts', {}) if contract_profiles is None
+                        else contract_profiles.get(repo, {}))
+            if not contract_name or contract_name not in profiles:
+                raise ToolError('Unknown local contract')
+            hint, evidence = contract(
+                path, base, files, profiles[contract_name], contract_keys,
+                jobs.parent / 'contract-cache',
+            )
+            args['goal'] += '\n\n' + hint
         job = submit(**args)
         task_id = job['task_id']
         while job['state'] in ('queued', 'running'):
@@ -886,6 +903,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             return dict(job, task_id=task_id, requires_review=True)
         brief = result_for(task_id, True)['report']
         result = dict(brief, task_id=task_id, requires_review=True)
+        if evidence:
+            result['contract'] = evidence
         if persistent_review:
             if brief['status'] in ('ready_for_review', 'checks_failed'):
                 folder, report = finished(task_id)

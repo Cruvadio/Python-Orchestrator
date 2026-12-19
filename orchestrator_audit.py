@@ -16,7 +16,7 @@ from orchestrator_assertions import row_issues
 from orchestrator_feedback import diagnose, replace_failed
 from orchestrator_isolation import DockerIsolation
 from orchestrator_review import (
-    SECRET, archive, review, target, test_review_input,
+    SECRET, appended_tests, archive, review, target, test_review_input,
 )
 from orchestrator_sessions import atomic, codex
 
@@ -86,13 +86,18 @@ def environment(config, report):
     return repo, entry, docker
 
 
-def failure_data(tree, name, logs, checks):
+def failure_data(tree, name, logs, checks, *, require_complete=False):
     errors = []
     for check in checks:
         if check['status'] != 'failed':
             continue
         text = (logs / check['log']).read_text('utf8', errors='replace')
         items = diagnose(tree, [name], text[-64000:])
+        if require_complete and (
+                len(text) > 64000 or not items or len(items) != sum(
+                    line.startswith(('FAILED ', 'ERROR '))
+                    for line in text.splitlines())):
+            return []
         if len(items) == 1:
             types = re.findall(
                 r"<class '(int|str|bool|float|decimal.Decimal)'>", text,
@@ -148,7 +153,8 @@ def verify(config, folder, report, names, manager, retries, *,
             return saved
         if classify(report) == 'manual':
             raise ValueError('Manual review required')
-        request = test_review_input(config, folder, report, names)
+        request = test_review_input(config, folder, report, names,
+                                    relocate=True)
         policy = entry.get('auto_review', {})
         trusted = not previous and policy.get('skip_independent') is True
         if trusted:
@@ -173,9 +179,16 @@ def verify(config, folder, report, names, manager, retries, *,
                 source = path.read_text('utf8')
                 git(tree, 'apply', str(original), env=env)
                 candidate = path.read_text('utf8')
+                if not candidate.startswith(source):
+                    candidate = appended_tests(source, candidate, names)
+                    path.write_text(candidate, encoding='utf8')
+                    trusted = False
+                    mode = 'batch'
                 functions = additions(source, candidate, names)
                 turns = list(previous['turns']) if previous else []
                 history = []
+                seen_failures = set()
+                repeated = False
                 if previous:
                     errors = failure_data(tree, name, output.parent,
                                           previous['checks'][-1])
@@ -223,10 +236,22 @@ def verify(config, folder, report, names, manager, retries, *,
                         break
                     if statuses - {'passed', 'failed'} or step == retries:
                         break
-                    errors = failure_data(tree, name, output, checks)
+                    errors = failure_data(tree, name, output, checks,
+                                          require_complete=True)
                     failed = sorted({e['test'] for e in errors})
                     if not failed or set(failed) - set(names):
                         break
+                    signature = frozenset(
+                        (e['file'], e['test'], e['error'], e.get('key'),
+                         e['line'] if not e.get('key') else None,
+                         e.get('observed_type'),
+                         tuple(e.get('type_hints', [])))
+                        for e in errors
+                    )
+                    if signature in seen_failures:
+                        repeated = True
+                        break
+                    seen_failures.add(signature)
                     request = dict(
                         schema=dict.fromkeys(failed, 'string'),
                         prompt='Use no tools. Repair these failed pytest '
@@ -252,6 +277,8 @@ def verify(config, folder, report, names, manager, retries, *,
                     patch=str(output / 'changes.patch'), turns=turns,
                     checks=history, issues=issues,
                 )
+                if repeated:
+                    result['stop_reason'] = 'repeated_failure'
                 if previous:
                     result['previous_digest'] = failed_digest
                     result['feedback'] = feedback

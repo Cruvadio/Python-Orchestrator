@@ -9,8 +9,9 @@ from fastmcp.exceptions import ToolError
 
 from orchestrator import check_digest, git, read_object, run_environment
 from orchestrator_audit import inputs
+from orchestrator_contracts import contract, extract
 from orchestrator_mcp import create_server, write_json
-from orchestrator_review import added_tests
+from orchestrator_review import added_tests, appended_tests
 
 
 class ExecuteTest(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +100,80 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
                 return (await client.call_tool(
                     'execute_task', dict(self.params, **flags),
                 )).data
+
+    async def test_scoped_contract_and_blob_invalidation(self):
+        source = self.repo / 'api.py'
+        source.write_text("raise RuntimeError('never import')\n"
+                          "def plan():\n"
+                          "    return {'labels': 'private', 'other': 1}\n")
+        self.git('add', 'api.py')
+        self.git('commit', '-m', 'API')
+        self.base = self.git('rev-parse', 'HEAD')
+        profile = dict(source='api.py', target=self.file.name,
+                       function='plan', keys=['labels'])
+        self.entry['contracts'] = {'excel': profile}
+        for keys in (['other'], ['token'], [], ['labels', 'labels']):
+            with self.assertRaises(ToolError):
+                await self.execute(contract_name='excel', contract_keys=keys)
+        self.assertFalse((self.run / 'report.json').exists())
+        source.write_text("def plan():\n    return {'new': 1}\n")
+        result = await self.execute(contract_name='excel',
+                                    contract_keys=['labels'])
+        self.assertFalse(result['contract']['cached'])
+        report = read_object(self.run / 'report.json')
+        self.assertEqual(report['worker_files'], [self.file.name])
+        self.assertEqual(report['goal'], self.params['goal'] +
+                         '\n\nVerified return keys of plan(): labels')
+        cache = self.config.parent / 'contract-cache'
+        args = ([self.file.name], profile, ['labels'], cache)
+        with patch('orchestrator_contracts.extract') as parse:
+            _, evidence = contract(self.repo, self.base, *args)
+            self.assertTrue(evidence['cached'])
+            parse.assert_not_called()
+        self.git('commit', '-am', 'change API')
+        with self.assertRaisesRegex(ValueError, 'Contract changed'):
+            contract(self.repo, self.git('rev-parse', 'HEAD'), *args)
+
+    def test_contract_rejects_ambiguous_returns(self):
+        for body in ("return {**data}", "return {key: 1}",
+                     "return {'x': 1, 'x': 2}", "return dict(x=1)",
+                     "if ok: return {}\n    return {'x': 1}"):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                extract('def plan():\n    ' + body, 'plan', ['x'])
+
+    def test_only_plain_insertions_can_be_relocated(self):
+        body = 'def test_new():\n    assert value() == 1\n'
+        original = self.old.decode()
+        names = ['test_new']
+        candidate = body + '\n\n' + original
+        self.assertEqual(appended_tests(original, candidate, names),
+                         original + '\n\n' + body)
+        for changed in (candidate.replace('return 1', 'return 0'),
+                        '@skip\n' + candidate, 'import os\n' + candidate,
+                        candidate + '# extra\n'):
+            with self.assertRaises(ValueError):
+                appended_tests(original, changed, names)
+
+    async def test_repeated_reviewer_error_stops_before_third_turn(self):
+        docker = Mock(image='fixture')
+
+        def verify(command, tree, log, *args, **kwargs):
+            log.write_text('test_value.py:6: AssertionError\n'
+                           'FAILED test_value.py::test_new - assert 1 == 0\n')
+            return 'failed', 1
+
+        docker.run_check.side_effect = verify
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer:
+            reviewer.side_effect = lambda *a: dict(answer={'test_new': ''})
+            result = await self.execute(auto_review=True, review_retries=2,
+                                        persistent_review=True,
+                                        expected_tests=['test_new'])
+            self.assertEqual(reviewer.call_count, 2)
+            self.assertEqual(result['candidate']['stop_reason'],
+                             'repeated_failure')
+            self.assertEqual(result['candidate']['audit'], 'manual')
 
     async def test_default_and_invalid_flags(self):
         with self.assertRaises(ToolError):
