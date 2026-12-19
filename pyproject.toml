@@ -29,4 +29,5 @@ py-modules = [
     "orchestrator_isolation", "orchestrator_stats", "orchestrator_review",
     "orchestrator_context", "orchestrator_batch", "orchestrator_plan",
     "orchestrator_graph", "orchestrator_feedback", "orchestrator_assertions",
+    "orchestrator_sessions", "orchestrator_audit",
 ]

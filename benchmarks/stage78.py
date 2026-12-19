@@ -21,7 +21,7 @@ from orchestrator_mcp import create_server
 OUT = ROOT / 'benchmark-getbi-excel-stage78'
 
 
-async def flash_batch(out):
+async def flash_batch(out, cases=CASES, *, review_root=None):
     draft = read_object(out / 'codex/draft.json')
     if (draft['files'] != [TARGET] or draft['repo'] != REPO
             or draft['base_ref'] != BASE or draft['model'] != MODEL
@@ -30,7 +30,8 @@ async def flash_batch(out):
     folder = out / 'delegated'
     folder.mkdir(exist_ok=True)
     checkpoint = folder / 'execute.json'
-    server = create_server(CONFIG, CONFIG.parent / '.orchestrator/mcp-jobs')
+    server = create_server(CONFIG, CONFIG.parent / '.orchestrator/mcp-jobs',
+                           review_root=review_root)
     async with Client(server) as client:
         async def call(name, **args):
             return (await client.call_tool(name, args)).data
@@ -46,7 +47,9 @@ async def flash_batch(out):
                 raise ValueError('Unexpected routing')
             (folder / 'submitted').touch(exist_ok=False)
             result = await call('execute_task', **draft, auto_review=True,
-                                expected_tests=[c['test'] for c in CASES])
+                                persistent_review=review_root is not None,
+                                review_retries=2 if review_root else 0,
+                                expected_tests=[c['test'] for c in cases])
             save(checkpoint, result)
         result = read_object(checkpoint)
         print(result['status'], result['task_id'], flush=True)
@@ -72,7 +75,7 @@ async def flash_batch(out):
         source = git(repo, 'show', f'{BASE}:{TARGET}',
                      env=run_environment()).decode()
         check_scope(source, (Path(report['worktree']) / TARGET).read_text(
-            encoding='utf8'))
+            encoding='utf8'), cases)
         save(folder / 'run.json', state)
     return result, report, state, source, repo, diff, draft
 

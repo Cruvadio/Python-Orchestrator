@@ -31,10 +31,10 @@ ITEMS = [{'id': c['id'], 'goal': f"Add exactly {c['test']}. {c['goal']}"}
          for c in CASES]
 
 
-def check_scope(original, candidate):
+def check_scope(original, candidate, cases=CASES):
     old = ast.parse(original)
     new = ast.parse(candidate)
-    expected = {c['test'] for c in CASES}
+    expected = {c['test'] for c in cases}
     for node in list(new.body):
         if isinstance(node, ast.FunctionDef) and node.name in expected:
             expected.remove(node.name)
@@ -46,7 +46,7 @@ def check_scope(original, candidate):
         raise ValueError(f'Unexpected changes or missing tests: {expected}')
 
 
-def direct(folder, source, repo, isolation, goal):
+def direct(folder, source, repo, isolation, goal, cases=CASES):
     env = run_environment()
     with TemporaryDirectory(prefix='excel-batch-',
                             dir=Path.home() / '.codex/worktrees') as temp:
@@ -56,7 +56,8 @@ def direct(folder, source, repo, isolation, goal):
             baseline = test_worktree(isolation, tree, folder, 'baseline.log')
             if baseline != 'passed':
                 raise ValueError('Baseline failed')
-            prompt = (goal + '\nReturn only the six new pytest functions '
+            count = 'six' if len(cases) == 6 else str(len(cases))
+            prompt = (goal + f'\nReturn only the {count} new pytest functions '
                       'in the function field, with any imports inside them. '
                       'Use the existing test module below.\n\n' + source)
             for stage in ('implementation', 'repair'):
@@ -65,7 +66,7 @@ def direct(folder, source, repo, isolation, goal):
                     codex(folder, stage, prompt, {'function': 'string'}, CODEX)
                 code = read_object(result)['function'].strip()
                 candidate = source.rstrip() + '\n\n\n' + code + '\n'
-                check_scope(source, candidate)
+                check_scope(source, candidate, cases)
                 (tree / TARGET).write_text(candidate, encoding='utf-8')
                 log = stage + '.log'
                 status = test_worktree(isolation, tree, folder, log)

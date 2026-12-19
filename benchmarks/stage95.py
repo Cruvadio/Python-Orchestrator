@@ -20,6 +20,7 @@ from orchestrator import (
 from orchestrator_assertions import review_request
 from orchestrator_feedback import diagnose, replace_failed
 from orchestrator_isolation import DockerIsolation
+from orchestrator_sessions import delta as delta
 
 
 OUT = ROOT / 'benchmark-getbi-excel-stage95'
@@ -44,13 +45,6 @@ def measure(folder, stage, prompt, schema, persist=False, session=None):
                if e['type'] == 'item.completed']
     return read_object(path), dict(usage=usage, credits=codex_credits(usage),
                                    chars=len(prompt), actions=actions)
-
-
-def delta(total, previous):
-    diff = {k: v - previous.get(k, 0) for k, v in total.items()}
-    if any(v < 0 for v in diff.values()) or not diff['input_tokens']:
-        raise ValueError('Expected cumulative usage from resumed CLI')
-    return diff
 
 
 def correction(folder, tree, candidate, session):

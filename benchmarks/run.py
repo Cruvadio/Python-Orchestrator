@@ -4,7 +4,6 @@ from collections import Counter
 from difflib import SequenceMatcher
 import json
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -13,6 +12,9 @@ from orchestrator import (
     run_process, run_task, snapshot,
 )
 from orchestrator_isolation import DockerIsolation
+from orchestrator_sessions import (
+    codex as codex, codex_usage as codex_usage, events as events, save as save,
+)
 
 
 TARGET = 'tests/unit_tests/getbi/test_mcp_excel_parser.py'
@@ -21,73 +23,6 @@ CHECK = ['python', '-m', 'pytest', '-q', '--noconftest', '-p',
          'no:cacheprovider', TARGET]
 MODEL = 'proxyapi/deepseek/deepseek-v4.1-flash-1214'
 HERE = Path(__file__).resolve().parent
-
-
-def save(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n',
-                    encoding='utf-8')
-
-
-def codex(path, stage, prompt, schema, model, *, session=None, persist=False):
-    """Keep sessions private by default. Resume only this folder's own ID."""
-    thread = path / 'review-thread.json'
-    if session is not None:
-        if not persist or read_object(thread) != dict(id=session, model=model):
-            raise ValueError('Resume requires the original benchmark session')
-        from uuid import UUID
-        if str(UUID(session)) != session:
-            raise ValueError('Invalid session ID')
-    shape = path / f'{stage}-schema.json'
-    save(shape, {
-        'type': 'object', 'properties': {
-            key: {'type': value} for key, value in schema.items()
-        },
-        'required': list(schema), 'additionalProperties': False,
-    })
-    result = path / f'{stage}-result.json'
-    started = monotonic()
-    with (path / f'{stage}.jsonl').open('wb') as stdout:
-        with (path / f'{stage}.stderr').open('wb') as stderr:
-            command = [
-                'codex', 'exec', '--ignore-user-config',
-                '--skip-git-repo-check', '--sandbox', 'read-only',
-                '-c', 'model_reasoning_effort="medium"', '--model', model,
-                '--json', '--cd', str(path),
-            ]
-            if not persist:
-                command.append('--ephemeral')
-            if session:
-                command.append('resume')
-            command.extend(['--output-schema', str(shape),
-                            '--output-last-message', str(result)])
-            if session:
-                command.append(session)
-            subprocess.run([*command, '-'], input=prompt.encode('utf-8'),
-                           stdout=stdout, stderr=stderr,
-                           timeout=900, check=True)
-    if persist:
-        started_ids = [e['thread_id'] for e in events(path, stage)
-                       if e.get('type') == 'thread.started']
-        if len(started_ids) != 1 or session and started_ids != [session]:
-            raise ValueError('Unexpected Codex session')
-        save(thread, dict(id=started_ids[0], model=model))
-    duration = round(monotonic() - started, 2)
-    return read_object(result), codex_usage(path, stage), duration
-
-
-def events(path, stage):
-    for line in (path / f'{stage}.jsonl').read_text('utf-8-sig').splitlines():
-        yield json.loads(line)
-
-
-def codex_usage(path, stage):
-    usage = Counter()
-    for event in events(path, stage):
-        if event.get('type') == 'turn.completed':
-            usage.update(event['usage'])
-    if not usage.get('input_tokens'):
-        raise ValueError(f'Codex did not report token usage for {stage}')
-    return dict(usage)
 
 
 def read_added_test(base, candidate, expected):

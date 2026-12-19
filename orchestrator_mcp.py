@@ -48,6 +48,8 @@ from orchestrator_batch import batch, estimate, pro_review, template
 from orchestrator_plan import decompose
 from orchestrator_graph import Graphs, integrate
 from orchestrator_stats import proxy_cost, review_state, statistics
+from orchestrator_sessions import Reviewer
+from orchestrator_audit import batch_audit, verified_dir, verify
 from orchestrator_review import (
     cleanup, commit_applied, review, target, test_review_input,
 )
@@ -317,7 +319,8 @@ def assess_route(settings, repo, assessment, files, checks, files_count=None,
     }
 
 
-def create_server(config, jobs, *, allow_file_selection=False):
+def create_server(config, jobs, *, allow_file_selection=False,
+                  review_root=None):
     settings = read_object(config)
     configured_repositories(settings)
     configured_models(settings)
@@ -333,6 +336,13 @@ def create_server(config, jobs, *, allow_file_selection=False):
             'authorization and repository policy. '
             'Use prepare_test_review for one combined review and repair '
             'of appended tests. Verify corrections separately. '
+            'Only when authorized, run_test_review spends Codex quota '
+            'using a persistent reviewer for that repository. '
+            'With explicit Codex authorization, execute_task with '
+            'persistent_review=true verifies proposals in Docker. For '
+            'candidate.audit=batch, pass IDs and candidate digests to '
+            'audit_test_batch only when independent review is authorized. '
+            'Never apply a candidate using the original Flash digest. '
             'For automatic delegation first use '
             'route_task. Only submit when delegate is true, passing the same '
             'files and checks plus returned routing and model. Use '
@@ -703,7 +713,31 @@ def create_server(config, jobs, *, allow_file_selection=False):
             raise ToolError('Report ID mismatch')
         return folder, report
 
+    def reviewer(repo):
+        settings = read_object(config)
+        entry = configured_repositories(settings).get(repo)
+        if not entry:
+            raise ToolError('Unknown repository')
+        root = review_root or jobs / '.reviewers'
+        path = config_path(entry['path'], config.parent, repo)
+        options = settings.get('reviewer', {})
+        return Reviewer(root, repo, path,
+                        model=options.get('model', 'gpt-6.2-sol'),
+                        max_turns=options.get('max_turns', 20),
+                        context_limit=options.get('context_limit', 100000))
+
     @mcp.tool
+    def get_review_session(repo: str) -> dict:
+        """Show repository reviewer usage and rotation limits without code."""
+        return reviewer(repo).status()
+
+    @mcp.tool
+    def reset_review_session(repo: str, confirm: bool) -> dict:
+        """Detach this reviewer. Preserve prior reports and receipts."""
+        if not confirm:
+            raise ToolError('Confirm reviewer reset')
+        return reviewer(repo).reset()
+
     def prepare_test_review(task_id: str, patch_sha256: str,
                             expected_tests: list[str]) -> dict:
         """Prepare one Codex review-and-repair turn. No provider or writes."""
@@ -713,6 +747,27 @@ def create_server(config, jobs, *, allow_file_selection=False):
         with locked_config(config):
             request = test_review_input(config, folder, report, expected_tests)
         return dict(request, task_id=task_id, patch_sha256=patch_sha256)
+
+    mcp.tool(prepare_test_review)
+
+    @mcp.tool
+    def run_test_review(task_id: str, patch_sha256: str,
+                        expected_tests: list[str], authorized: bool) -> dict:
+        """Spend Codex quota to suggest replacements. Never apply or commit."""
+        if not authorized:
+            raise ToolError('Codex review requires authorization')
+        folder, report = finished(task_id)
+        if patch_sha256 != report.get('patch_sha256'):
+            raise ToolError('Review the exact patch first')
+        with locked_config(config):
+            request = test_review_input(config, folder, report, expected_tests)
+            manager = reviewer(report['repo'])
+        result = manager.run([report['id'], patch_sha256], request['prompt'],
+                             request['schema'])
+        changes = {k: v for k, v in result.pop('answer').items() if v.strip()}
+        return dict(result, task_id=task_id, patch_sha256=patch_sha256,
+                    replacements=changes, requires_review=True,
+                    issues=request['issues'])
 
     @mcp.tool
     def review_task(task_id: str) -> dict:
@@ -756,18 +811,56 @@ def create_server(config, jobs, *, allow_file_selection=False):
         return required_text(message, 'message')
 
     @mcp.tool
+    def verify_test_review(task_id: str, patch_sha256: str,
+                           expected_tests: list[str], authorized: bool,
+                           review_retries: int = 0,
+                           feedback: str | None = None,
+                           failed_digest: str | None = None) -> dict:
+        """Resume Codex review and Docker checks without rerunning Flash."""
+        if (not authorized or not 0 <= review_retries <= 2
+                or (feedback is None) != (failed_digest is None)):
+            raise ToolError('Authorize reviewer and select 0-2 retries')
+        folder, report = finished(task_id)
+        if report['patch_sha256'] != patch_sha256:
+            raise ToolError('Review the exact patch first')
+        return verify(config, folder, report, expected_tests,
+                      reviewer(report['repo']), review_retries,
+                      feedback=feedback, failed_digest=failed_digest)
+
+    @mcp.tool
+    def audit_test_batch(candidates: dict[str, str], authorized: bool) -> dict:
+        """One paid independent audit of task_id to candidate digest pairs."""
+        if not authorized or not 1 <= len(candidates) <= 10:
+            raise ToolError('Authorize 1-10 candidates')
+        tasks = [(*finished(k), v) for k, v in sorted(candidates.items())]
+        manager = reviewer(tasks[0][1]['repo'])
+        return batch_audit(config, tasks, manager.folder / 'audits',
+                           manager.model)
+
+    @mcp.tool
     async def execute_task(
         repo: str, goal: str, files: list[str], checks: list[str],
         routing: Assessment, acceptance: list[str],
         base_ref: str = 'HEAD', auto_review: bool = False,
         expected_tests: list[str] | None = None, apply: bool = False,
         commit: bool = False, message: str | None = None,
+        persistent_review: bool = False, review_retries: int = 0,
     ) -> dict:
         """Run one Flash task. Writes require opt-in. Do not retry on timeout.
 
         For automatic review specify exact new pytest names. On uncertainty
         use the returned task_id for manual review. No push or Pro calls.
+        persistent_review=true authorizes Codex quota for review and up to
+        review_retries corrections. It never writes to the main checkout.
         """
+        if (not 0 <= review_retries <= 2
+                or review_retries and not persistent_review
+                or persistent_review and (
+                    not auto_review or apply or commit or len(files) != 1
+                    or routing.task_type != 'unit_test'
+                    or routing.complexity != 'small' or routing.risk != 'low'
+                )):
+            raise ToolError('Invalid persistent review options')
         if (commit and not apply or apply and not auto_review
                 or message is not None and not commit or routing.pro_review):
             raise ToolError('Invalid write flags or Pro review requested')
@@ -793,6 +886,20 @@ def create_server(config, jobs, *, allow_file_selection=False):
             return dict(job, task_id=task_id, requires_review=True)
         brief = result_for(task_id, True)['report']
         result = dict(brief, task_id=task_id, requires_review=True)
+        if persistent_review:
+            if brief['status'] in ('ready_for_review', 'checks_failed'):
+                folder, report = finished(task_id)
+                try:
+                    candidate = await asyncio.to_thread(
+                        verify, config, folder, report, expected_tests,
+                        reviewer(repo), review_retries,
+                    )
+                    result.update(candidate=candidate, requires_review=(
+                        candidate['audit'] != 'local'))
+                except (ValueError, SyntaxError, OSError,
+                        subprocess.SubprocessError) as error:
+                    result.update(reason=str(error))
+            return result
         if brief['status'] == 'checks_failed':
             _, report = finished(task_id)
             if report.get('repair_context'):
@@ -1155,8 +1262,20 @@ def create_server(config, jobs, *, allow_file_selection=False):
                 report.update(cost_rub=cost, cost_incomplete=incomplete)
             else:
                 report.pop('cost_rub', None)
+        verification = verified_dir(path.parent) / 'verification.json'
+        if verification.is_file():
+            candidate = read_object(verification)
+            if candidate['source_digest'] != report.get('patch_sha256'):
+                raise ToolError('Candidate source mismatch')
+            report['candidate'] = candidate
         if compact:
-            return {'task_id': task_id, 'report': summary(report)}
+            brief = summary(report)
+            if 'candidate' in report:
+                brief['candidate'] = {
+                    k: report['candidate'][k]
+                    for k in ('digest', 'audit', 'status', 'tests')
+                }
+            return {'task_id': task_id, 'report': brief}
         runs = [report.get('baseline') or {}, *report['attempts']]
         for attempt in runs:
             for check in attempt.get('checks', []):

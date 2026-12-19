@@ -8,6 +8,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from orchestrator import check_digest, git, read_object, run_environment
+from orchestrator_audit import inputs
 from orchestrator_mcp import create_server, write_json
 from orchestrator_review import added_tests
 
@@ -72,7 +73,8 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         write_json(path, dict(
             id=self.run.name, repo='fixture', repository_path=str(self.repo),
             status='ready_for_review', route=task['route'],
-            model=task['model'],
+            model=task['model'], isolation_image='fixture',
+            goal=task['goal'], acceptance=task['acceptance'],
             worker_files=[self.file.name], base_commit=self.base,
             check_names=['unit'], check_digest=check_digest(self.entry,
                                                             ['unit']),
@@ -89,7 +91,7 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
     async def execute(self, **flags):
         write_json(self.config, dict(
             model='proxyapi/deepseek/deepseek-flash', runs_dir='runs',
-            repositories={'fixture': self.entry},
+            repositories={'fixture': self.entry}, worktrees_dir='.',
         ))
         server = create_server(self.config, self.config.parent / 'jobs')
         with patch('orchestrator_mcp.start_worker', self.worker):
@@ -104,6 +106,137 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
         result = await self.execute()
         self.assertTrue(result['requires_review'])
         self.assertEqual(self.file.read_bytes(), self.old)
+
+    async def test_review_verifies_and_audits_without_applying(self):
+        flags = dict(auto_review=True, expected_tests=['test_new'],
+                     persistent_review=True)
+        with self.assertRaises(ToolError):
+            await self.execute(**flags, apply=True)
+        check = Mock()
+        check.image = 'fixture'
+
+        def verify(command, tree, log, *args, **kwargs):
+            self.assertNotEqual(tree, self.repo)
+            self.assertIn('== 1', (tree / self.file.name).read_text())
+            log.write_text('2 passed in 0.1s\n')
+            return 'passed', 0
+
+        check.run_check.side_effect = verify
+        self.new = self.new.replace(b'== 1', b'== 0')
+        replacement = 'def test_new():\n    assert value() == 1'
+        with patch('orchestrator_audit.DockerIsolation', return_value=check), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer, \
+                patch('orchestrator_audit.codex') as independent:
+            reviewer.return_value = dict(answer={'test_new': replacement})
+            independent.return_value = ({'test_new': True}, {}, 1)
+            result = await self.execute(**flags)
+            candidate = result['candidate']
+            self.assertEqual(candidate['audit'], 'batch')
+            self.assertNotEqual(candidate['digest'], result['patch_sha256'])
+            self.assertIn('== 0', (self.run / 'changes.patch').read_text())
+            server = create_server(self.config, self.config.parent / 'jobs')
+            async with Client(server) as client:
+                args = dict(authorized=True, candidates={
+                    result['task_id']: candidate['digest'],
+                })
+                for cached in (False, True):
+                    audit = await client.call_tool('audit_test_batch', args)
+                    self.assertEqual(audit.data['cached'], cached)
+                    self.assertEqual(audit.data['accepted'], ['test_new'])
+                    self.assertEqual(list(audit.data['candidates'].values()),
+                                     [candidate['digest']])
+                report = read_object(self.run / 'report.json')
+                task = self.run, report, candidate['digest']
+                with self.assertRaisesRegex(ValueError, 'overlapping'):
+                    inputs(self.config, [task, task])
+                other = dict(report, base_commit='0' * 40)
+                with self.assertRaisesRegex(ValueError, 'Different'):
+                    inputs(self.config, [task, (self.run, other, task[2])])
+                Path(candidate['patch']).write_bytes(b'tampered')
+                with self.assertRaises(ToolError):
+                    await client.call_tool('audit_test_batch', args)
+            independent.assert_called_once()
+            self.assertEqual(check.run_check.call_count, 2)
+        self.assertEqual(self.file.read_bytes(), self.old)
+        self.assertEqual(self.base, self.git('rev-parse', 'HEAD'))
+
+    async def test_failed_docker_check_blocks_audit(self):
+        docker = Mock(image='fixture')
+        docker.run_check.return_value = 'failed', 1
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run', return_value={
+                    'answer': {'test_new': ''},
+                }):
+            result = await self.execute(auto_review=True,
+                                        persistent_review=True,
+                                        expected_tests=['test_new'])
+        self.assertEqual(result['candidate']['audit'], 'manual')
+        self.assertTrue(result['requires_review'])
+
+    async def test_feedback_requires_failed_digest_and_keeps_history(self):
+        docker = Mock(image='fixture')
+
+        def verify(command, tree, log, *args, **kwargs):
+            if '== 0' in (tree / self.file.name).read_text():
+                log.write_text('1 failed, 1 passed in 0.1s\n')
+                return 'failed', 1
+            log.write_text('2 passed in 0.1s\n')
+            return 'passed', 0
+
+        docker.run_check.side_effect = verify
+        self.new = self.new.replace(b'== 1', b'== 0')
+        replacement = 'def test_new():\n    assert value() == 1'
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer:
+            reviewer.side_effect = [
+                dict(answer={'test_new': ''}),
+                dict(answer={'test_new': replacement}),
+            ]
+            result = await self.execute(auto_review=True,
+                                        persistent_review=True,
+                                        expected_tests=['test_new'])
+            first = result['candidate']
+            args = dict(task_id=result['task_id'], authorized=True,
+                        patch_sha256=result['patch_sha256'],
+                        expected_tests=['test_new'], feedback='Expect one',
+                        failed_digest='0' * 64)
+            server = create_server(self.config, self.config.parent / 'jobs')
+            async with Client(server) as client:
+                with self.assertRaises(ToolError):
+                    await client.call_tool('verify_test_review', args)
+                args['failed_digest'] = first['digest']
+                for _ in range(2):
+                    reply = await client.call_tool('verify_test_review', args)
+                    self.assertEqual(reply.data['status'], 'passed')
+                    self.assertEqual(len(reply.data['turns']), 2)
+                    self.assertEqual(reply.data['previous_digest'],
+                                     first['digest'])
+                args['feedback'] = 'Different'
+                with self.assertRaises(ToolError):
+                    await client.call_tool('verify_test_review', args)
+            self.assertEqual(reviewer.call_count, 2)
+            self.assertIn('== 0', Path(first['patch']).read_text())
+
+    async def test_skip_only_with_explicit_local_policy_and_collection(self):
+        self.entry['auto_review']['skip_independent'] = True
+        docker = Mock(image='fixture')
+
+        def verify(command, tree, log, *args, **kwargs):
+            log.write_text('2 passed in 0.1s\n')
+            return 'passed', 0
+
+        docker.run_check.side_effect = verify
+        with patch('orchestrator_audit.DockerIsolation',
+                   return_value=docker), \
+                patch('orchestrator_mcp.Reviewer.run') as reviewer:
+            result = await self.execute(auto_review=True,
+                                        persistent_review=True,
+                                        expected_tests=['test_new'])
+        self.assertEqual(result['candidate']['audit'], 'local')
+        self.assertFalse(result['requires_review'])
+        reviewer.assert_not_called()
 
     async def test_missing_tests_stop_application(self):
         self.count = 1
@@ -133,6 +266,22 @@ class ExecuteTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('assert value() == 1', req['prompt'])
             self.assertNotIn('return 1', req['prompt'])
             self.assertEqual(req['schema'], {'test_new': 'string'})
+            with self.assertRaises(ToolError):
+                await client.call_tool('run_test_review',
+                                       dict(args, authorized=False))
+            with patch('orchestrator_mcp.Reviewer.run') as review:
+                review.return_value = {'answer': {'test_new': ''}}
+                response = await client.call_tool(
+                    'run_test_review', dict(args, authorized=True),
+                )
+                self.assertEqual(response.data['replacements'], {})
+                review.assert_called_once()
+            status = await client.call_tool('get_review_session',
+                                            {'repo': 'fixture'})
+            self.assertFalse(status.data['active'])
+            with self.assertRaises(ToolError):
+                await client.call_tool('reset_review_session',
+                                       {'repo': 'fixture', 'confirm': False})
             with self.assertRaises(ToolError):
                 await client.call_tool('prepare_test_review',
                                        dict(args, patch_sha256='wrong'))

@@ -12,7 +12,8 @@ PRIVATE = re.compile(
 LOCATION = re.compile(
     r'^([^:\r\n]+\.py):([1-9]\d{0,6}): '
     r'(KeyError|IndexError|AssertionError|AttributeError|TypeError|'
-    r'ValueError|NameError|RuntimeError|ZeroDivisionError)$', re.M,
+    r'ValueError|NameError|RuntimeError|ZeroDivisionError|StopIteration)$',
+    re.M,
 )
 
 
