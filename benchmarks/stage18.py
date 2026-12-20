@@ -1,26 +1,25 @@
-"""Replay stage 17 in an isolated MCP history with no model requests."""
+"""Isolated stage 17 replay. Only --paid-paired requests a Codex review."""
 
 import asyncio
 import shutil
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fastmcp import Client
 
-from benchmarks.stage17 import SERIES
+from benchmarks.stage14 import ROOT
+from benchmarks.summarize import codex_credits
 from orchestrator import read_object
 from orchestrator_graph import review_digest
-from orchestrator_graph_review import request
+from orchestrator_graph_review import case_command, registry, request
 from orchestrator_mcp import create_server
 from orchestrator_sessions import save
 
+SERIES = ROOT / 'learning17'
 
-async def replay(root):
-    settings = read_object(SERIES / 'config.json')
-    settings['runs_dir'] = str(SERIES / 'runs')
-    # Bind a new local review policy to disposable graph copies only.
-    # Keep original job reports, node states and patch digests unchanged.
-    entry = settings['repositories']['orders']
+
+def extended(entry):
     entry['graph_review_checks'] = {
         'duplicates.py': [
             'python',
@@ -32,6 +31,74 @@ async def replay(root):
             ),
         ],
     }
+
+
+def install_policy(config, entry):
+    extended(entry)
+    source = read_object(SERIES / 'stage18.json')
+    case = source['case']
+    key = sha256(case_command(case, entry['worker_files'])[-1].encode()).hexdigest()
+    if key != source['receipt']['id'] or not source['receipt']['saved']:
+        raise ValueError('Changed regression')
+    graph = {'repo': 'orders', 'options': {'path': entry['path']}}
+    path = registry(config, graph)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    failed = read_object(SERIES / '2/summary.json')
+    if failed['patch_sha256'] != source['results'][1]['patch_sha256']:
+        raise ValueError('Different source graph')
+    data = {
+        key: {
+            'case': case,
+            'graph_id': failed['graph_id'],
+            'patch_sha256': failed['patch_sha256'],
+        }
+    }
+    if not path.exists():
+        save(path, data)
+    if read_object(path) != data:
+        raise ValueError('Unexpected regression registry')
+
+
+async def focused_review(call, folder, result, rows):
+    from time import monotonic
+
+    start = monotonic()
+    answer = await call(
+        'review_task_graph',
+        graph_id=result['graph_id'],
+        patch_sha256=result['patch_sha256'],
+        authorized=True,
+    )
+    elapsed = monotonic() - start
+    save(folder / 'focused.json', answer)
+    turn = answer.get('review', {})
+    if not turn and answer['status'] != 'checks_failed':
+        raise ValueError('Missing review')
+    usage = turn.get('usage', {})
+    verdict = {}
+    for node, row, _ in rows:
+        key = node['id']
+        verdict[row['worker_files'][0].split('.')[0]] = (
+            key in answer.get('local', []) or turn.get('answer', {}).get(key) == 'PASS'
+        )
+    metrics = {
+        'usage': usage,
+        'seconds': elapsed,
+        'credits': codex_credits(usage) if usage else 0,
+        'patch_sha256': result['patch_sha256'],
+        'verdict': verdict,
+        'status': answer['status'],
+        'cli_seconds': turn.get('seconds', 0),
+    }
+    save(folder / 'review.json', metrics)
+    print(answer, metrics)
+
+
+async def replay(root, *, paid=False):
+    settings = read_object(SERIES / 'config.json')
+    settings['runs_dir'] = str(SERIES / 'runs')
+    entry = settings['repositories']['orders']
+    extended(entry)
     config = root / 'config.json'
     save(config, settings)
     jobs = root / 'jobs'
@@ -95,12 +162,36 @@ async def replay(root):
             'focused': len(request(disputed)[0].encode()),
         }
         print('Prompt bytes', sizes)
+        if paid:
+            (root / 'submitted').touch(exist_ok=False)
+            answer = (
+                await client.call_tool(
+                    'review_task_graph', dict(graphs[0], authorized=True)
+                )
+            ).data
+            save(root / 'paired.json', answer)
+            print(answer, codex_credits(answer['review']['usage']))
+            return
         save(
             SERIES / 'stage18.json',
-            {'case': case, 'receipt': receipt, 'results': results, 'prompt_bytes': sizes},
+            {
+                'case': case,
+                'receipt': receipt,
+                'results': results,
+                'prompt_bytes': sizes,
+            },
         )
 
 
 if __name__ == '__main__':
-    with TemporaryDirectory() as temp:
-        asyncio.run(replay(Path(temp).resolve()))
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--paid-paired', action='store_true')
+    if parser.parse_args().paid_paired:
+        root = ROOT / 'focused18' / 'paired'
+        root.mkdir()
+        asyncio.run(replay(root, paid=True))
+    else:
+        with TemporaryDirectory() as temp:
+            asyncio.run(replay(Path(temp).resolve()))
