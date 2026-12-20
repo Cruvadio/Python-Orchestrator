@@ -272,6 +272,11 @@ class BatchItem(BaseModel):
     goal: str
 
 
+class ScopedItem(BatchItem):
+    files: list[str]
+    checks: list[str]
+    routing: Assessment
+    depends_on: list[str] = Field(default_factory=list)
 
 
 def create_server(config, jobs, *, allow_file_selection=False,
@@ -306,12 +311,16 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'For simple work use local templates without a planning model. '
             'For larger work call decompose_task on bounded requirements. '
             'Use execute_task_graph for authorized bounded graphs. '
+            'For multiple ready graphs, preview review_task_graphs with '
+            'their exact patch digests. Only authorize paid reviews explicitly. '
             'Use start_task_graph for manual parallel execution. '
             'Review each full patch before decide_graph_node. '
             'Keep local and blocked groups with Codex. Validate each ready '
             'group with route_task before submitting, only when authorized. '
             'Pass batch_size to route_task for independent same-scope '
             'goals, then prepare_batch. Set pro_review only when approved. '
+            'Use prepare_task_batches for mixed scopes in one repository. '
+            'Replan dependent or overlapping drafts after applying changes. '
             'Use pre_review_task only for explicitly authorized Pro review. '
             'Poll get_task_status with the returned ID. When finished, read '
             'get_task_result(compact=true) and every get_task_diff page. '
@@ -552,6 +561,54 @@ def create_server(config, jobs, *, allow_file_selection=False,
         )
 
     mcp.tool(prepare_batch)
+
+    @mcp.tool
+    def prepare_task_batches(repo: str, items: list[ScopedItem],
+                             base_ref: str = 'HEAD', max_batch: int = 10) -> dict:
+        """Group independent simple goals without expanding scope or submitting.
+        Declare dependencies by ID. Blocked goals require a new plan later."""
+        from orchestrator_batch import TEMPLATES
+
+        if not 1 <= len(items) <= 100 or not 1 <= max_batch <= 10:
+            raise ToolError('Expected 1–100 items and max_batch of 1–10')
+        ids = {item.id for item in items}
+        if len(ids) != len(items):
+            raise ToolError('Duplicate task ID')
+        groups = {}
+        blocked = []
+        local = []
+        for item in items:
+            if (not item.id.strip() or item.id != item.id.strip()
+                    or any(c in item.id for c in '[]\r\n')
+                    or item.id in item.depends_on or set(item.depends_on) - ids):
+                raise ToolError('Invalid task ID or dependency')
+            required_text(item.goal, 'goal')
+            if item.depends_on:
+                blocked.append({'id': item.id, 'depends_on': item.depends_on})
+                continue
+            route = item.routing
+            if (route.task_type not in TEMPLATES or route.risk != 'low'
+                    or route.requires_investigation or not route.has_tests
+                    or route.complexity not in ('small', 'auto')):
+                local.append(item.id)
+                continue
+            key = (tuple(sorted(set(strings(item.files, 'files')))),
+                   tuple(sorted(set(strings(item.checks, 'checks')))),
+                   route.model_dump_json(exclude={'batch_size'}))
+            groups.setdefault(key, []).append(item)
+
+        drafts = []
+        pinned = base_ref
+        for (files, checks, _), group in groups.items():
+            for start in range(0, len(group), max_batch):
+                chunk = group[start:start + max_batch]
+                goals = [BatchItem(id=i.id, goal=i.goal) for i in chunk]
+                draft = prepare_batch(repo, goals, list(files), list(checks),
+                                      chunk[0].routing, pinned)
+                if draft['delegate']:
+                    pinned = draft['submission']['base_ref']
+                drafts.append({'ids': [i.id for i in chunk], **draft})
+        return {'batches': drafts, 'blocked': blocked, 'local': local}
 
     def decompose_task(
         repo: str, goal: str, files: list[str], checks: list[str],
@@ -828,6 +885,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             )
         return Reviewer(root, repo, path,
                         graph_scope=graph_scope, graph_guard=guard,
+                        cache_window_seconds=options.get('cache_window_seconds', 600),
                         model=options.get('model', 'gpt-6.2-sol'),
                         max_turns=options.get('max_turns', 20),
                         context_limit=options.get('context_limit', 100000))
@@ -1381,11 +1439,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Graph patch changed')
         return graph, rows, path.parent
 
-    @mcp.tool
-    def review_task_graph(graph_id: str, patch_sha256: str,
-                          authorized: bool = False) -> dict:
-        """Recheck a finished graph. Only authorized=true permits a paid
-        persistent Codex review of disputed groups. Never applies changes."""
+    def review_one(graph_id, patch_sha256, authorized, *, planned=None):
         from orchestrator_graph_review import assess, partition, node_contract
         with locked_config(graphs.path(graph_id)):
             graph, rows, directory = checked_graph(graph_id, patch_sha256)
@@ -1403,6 +1457,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
                         graph['repo'], *(r for _, r, _ in rows),
                         graph=graph, disputed=disputed,
                     )
+                    if planned is not None and manager.batch_key() != planned:
+                        raise ToolError('Graph review scope changed. Replan the batch.')
                 contracts = {
                     n['id']: node_contract(config, graph, entry, n['files'])[1]
                     for n, _, _ in disputed
@@ -1417,6 +1473,58 @@ def create_server(config, jobs, *, allow_file_selection=False,
             if authorized or result['status'] != 'needs_review':
                 record(directory, graph, result, write_json)
             return result
+
+    @mcp.tool
+    def review_task_graph(graph_id: str, patch_sha256: str,
+                          authorized: bool = False) -> dict:
+        """Recheck a finished graph. Only authorized=true permits a paid
+        persistent Codex review of disputed groups. Never applies changes."""
+        return review_one(graph_id, patch_sha256, authorized)
+
+    @mcp.tool
+    def review_task_graphs(patches: dict[str, str], authorized: bool = False) -> dict:
+        """Batch ready graphs by session. Pass graph IDs mapped to patch SHA-256.
+        Default is local planning only. Authorized execution rechecks each graph
+        and can spend up to one CLI review per graph. Never applies patches."""
+        from orchestrator_graph_review import partition
+        from orchestrator_sessions import review_batches, review_usage
+
+        if not 1 <= len(patches) <= 32:
+            raise ToolError('Expected 1 to 32 graphs')
+        candidates = {}
+        for graph_id, digest in patches.items():
+            with locked_config(graphs.path(graph_id)):
+                graph, rows, directory = checked_graph(graph_id, digest)
+                summary = read_object(directory / 'summary.json')
+                if (summary.get('status') not in ('accepted', 'ready_for_review')
+                        or summary.get('graph_id') != graph_id
+                        or summary.get('patch_sha256') != digest):
+                    raise ToolError('Resume each graph to verify its final checks')
+                entry = configured_repositories(read_object(config))[graph['repo']]
+                _, disputed = partition(rows, entry, graph, summary['checks'])
+                manager = None
+                if disputed:
+                    manager = reviewer(graph['repo'], *(r for _, r, _ in rows),
+                                       graph=graph, disputed=disputed)
+                    if manager.status()['pending']:
+                        raise ToolError('Resolve the pending review before batching')
+                candidates[graph_id] = manager
+
+        options = read_object(config).get('reviewer', {})
+        batches = review_batches(candidates.items(), options.get('batch_size', 8))
+        results = {}
+        if authorized:
+            for group in batches:
+                for graph_id in group['graph_ids']:
+                    manager = candidates[graph_id]
+                    results[graph_id] = review_one(
+                        graph_id, patches[graph_id], True,
+                        planned=manager.batch_key() if manager else (),
+                    )
+        return {
+            'batches': batches, 'results': results, 'usage': review_usage(results),
+            'max_cli_calls': sum(m is not None for m in candidates.values()),
+        }
 
     @mcp.tool
     def confirm_graph_counterexample(graph_id: str, patch_sha256: str, node_id: str,

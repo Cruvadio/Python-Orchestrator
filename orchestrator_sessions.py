@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
-from time import monotonic
+from time import monotonic, time
 from uuid import UUID, uuid4
 
 from orchestrator import locked_config, read_object
@@ -136,13 +136,60 @@ def compact_requirements(prompt, contracts, known):
     return compact, reused
 
 
+def review_batches(candidates, batch_size):
+    """Keep compatible turns adjacent, serving expiring sessions first."""
+    if type(batch_size) is not int or not 1 <= batch_size <= 32:
+        raise ValueError('Expected review batch_size between 1 and 32')
+    groups = {}
+    now = time()
+    for graph_id, manager in candidates:
+        if manager is None:
+            key = (graph_id,)
+        else:
+            key = manager.batch_key()
+        if key not in groups:
+            cache = manager.cache_status(manager.state(), now) if manager else {}
+            groups[key] = (cache, [])
+        groups[key][1].append(graph_id)
+
+    def priority(item):
+        cache, ids = item
+        if cache.get('warm'):
+            return (0, cache['remaining_seconds'])
+        return (1 if cache else 2, -len(ids))
+
+    batches = []
+    for cache, ids in sorted(groups.values(), key=priority):
+        for start in range(0, len(ids), batch_size):
+            batches.append({'graph_ids': ids[start:start + batch_size],
+                            'cache': cache or None})
+    return batches
+
+
+def review_usage(results):
+    """Count only fresh CLI calls, never usage from a saved receipt."""
+    turns = [r['review'] for r in results.values()
+             if r.get('review') and not r['review'].get('cached')]
+    tokens = sum(t['usage']['input_tokens'] for t in turns)
+    cached = sum(t['usage'].get('cached_input_tokens', 0) for t in turns)
+    return {
+        'cli_calls': len(turns),
+        'resumed': sum(t['resumed'] for t in turns),
+        'input_tokens': tokens,
+        'cached_input_tokens': cached,
+        'cache_hit_pct': round(100 * cached / tokens, 2) if tokens else None,
+    }
+
+
 class Reviewer:
     """One serialized stream per configured checkout, with durable receipts."""
 
     def __init__(self, root, alias, repo, model='gpt-6.2-sol',
-                 context_limit=100000, max_turns=20, *, graph_scope=None, graph_guard=None):
+                 context_limit=100000, max_turns=20, *, graph_scope=None,
+                 graph_guard=None, cache_window_seconds=600):
         if (type(context_limit) is not int or context_limit < 24000
                 or type(max_turns) is not int or max_turns < 1
+                or type(cache_window_seconds) is not int or cache_window_seconds < 0
                 or not isinstance(model, str) or not model.strip()):
             raise ValueError('Invalid reviewer settings')
         self.binding = dict(repo=alias, path=str(Path(repo).resolve()))
@@ -159,6 +206,25 @@ class Reviewer:
         self.model = model
         self.limit = context_limit
         self.max_turns = max_turns
+        self.window = cache_window_seconds
+
+    def batch_key(self):
+        return self.folder, self.model, self.graph_guard
+
+    def cache_status(self, state, now):
+        last = state.get('last_turn_at')
+        age = now - last if last is not None else None
+        remaining = max(0, self.window - age) if age is not None and age >= 0 else 0
+        compatible = (state.get('session') and not state.get('pending')
+                      and state['model'] == self.model
+                      and (not self.graph_guard or state.get('graph_guard') == self.graph_guard)
+                      and state['turns'] < self.max_turns
+                      and state['context'] + 4096 < self.limit)
+        return dict(warm=bool(compatible and remaining), window_seconds=self.window,
+                    remaining_seconds=int(remaining) if compatible else 0,
+                    idle_seconds=int(age) if age is not None else None,
+                    last_cached_tokens=state.get('last_cached_tokens'),
+                    last_input_tokens=state.get('last_input_tokens'))
 
     def state(self):
         if not self.path.exists():
@@ -171,6 +237,7 @@ class Reviewer:
     def status(self):
         state = self.state()
         return dict(repo=self.binding['repo'], model=self.model,
+                    cache=self.cache_status(state, time()),
                     context_limit=self.limit, max_turns=self.max_turns,
                     active=bool(state.get('session')),
                     pending=bool(state.get('pending')),
@@ -206,6 +273,7 @@ class Reviewer:
             known = {}
             reused = []
             reason = None
+            cache = self.cache_status(state, time())
             if not state.get('session'):
                 reason = 'new'
             elif state['model'] != self.model:
@@ -214,6 +282,9 @@ class Reviewer:
                 reason = 'graph_changed'
             elif state['turns'] >= self.max_turns:
                 reason = 'max_turns'
+            elif self.graph and self.window and not cache['warm']:
+                reason = ('context_limit' if state['context'] + 4096 >= self.limit
+                          else 'cache_expired')
             else:
                 known = state.get('contracts', {})
                 compact, reused = compact_requirements(prompt, contracts, known)
@@ -251,9 +322,13 @@ class Reviewer:
                     or not all(isinstance(v, str) for v in answer.values())):
                 raise ValueError('Invalid reviewer response')
             state.update(session=thread['id'], turns=state['turns'] + 1,
+                         last_turn_at=time(), last_input_tokens=usage['input_tokens'],
+                         last_cached_tokens=usage.get('cached_input_tokens'),
                          usage=total, context=usage['input_tokens']
                          + usage['output_tokens'])
             result = dict(answer=answer, usage=usage, seconds=seconds,
+                          idle_seconds=cache['idle_seconds'],
+                          expected_warm=cache['warm'],
                           generation=generation, turn=state['turns'],
                           resumed=bool(session), rotation=reason, cached=False)
             if contracts:

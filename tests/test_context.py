@@ -92,6 +92,35 @@ class ContextTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await prepare())['delegate'])
         self.assertEqual(list(self.jobs.iterdir()), [])
 
+    async def test_automatic_batches(self):
+        route = dict(task_type='unit_test', complexity='small', risk='low',
+                     requires_investigation=False, has_tests=True)
+
+        def item(key, file='test_parser.py', **options):
+            return dict(id=key, goal='Check ' + key, files=[file],
+                        checks=['unit'], routing={**route, **options})
+
+        items = [item('a'), item('b', 'helpers.py'), item('c'),
+                 item('d', risk='high'), item('e', flash_only=True),
+                 dict(item('f'), depends_on=['a']), item('g')]
+        args = dict(repo='demo', items=items, max_batch=2)
+        async with self.client:
+            data = (await self.client.call_tool('prepare_task_batches', args)).data
+            self.assertEqual([b['ids'] for b in data['batches']],
+                             [['a', 'c'], ['g'], ['b'], ['e']])
+            self.assertEqual(data['local'], ['d'])
+            self.assertEqual(data['blocked'], [{'id': 'f', 'depends_on': ['a']}])
+            draft = data['batches'][0]['submission']
+            self.assertEqual(draft['routing']['batch_size'], 2)
+            self.assertEqual(draft['files'], ['test_parser.py'])
+            self.assertEqual(draft['base_ref'], self.base)
+            self.assertNotIn('[b]', draft['goal'])
+            for invalid in ([item('a'), item('a')], [items[5]], [item('x', 'auth.py')]):
+                response = await self.client.call_tool(
+                    'prepare_task_batches', dict(args, items=invalid), raise_on_error=False,
+                )
+                self.assertTrue(response.is_error)
+
     async def test_batch_draft_preserves_scope(self):
         async with self.client:
             scope = dict(repo='demo', files=['test_parser.py'],

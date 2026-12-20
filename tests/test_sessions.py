@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from orchestrator_sessions import Reviewer, graph_session_binding, save
+from orchestrator_sessions import Reviewer, graph_session_binding, review_batches, save
 
 
 class ReviewerTest(unittest.TestCase):
@@ -34,6 +34,55 @@ class ReviewerTest(unittest.TestCase):
 
     def ask(self, manager, key):
         return manager.run(key, 'Review', {'test_a': 'string'})
+
+    @patch('orchestrator_sessions.time')
+    def test_idle_rotation_preserves_receipts_and_restores_prompt(self, clock):
+        manager = self.manager(graph_scope=['a.py'], cache_window_seconds=60)
+        prompt = 'Review\n' + json.dumps({'test_a': {'requirements': ['x' * 200]}})
+
+        def request(key):
+            return manager.run(key, prompt, {'test_a': 'string'},
+                               contracts={'test_a': 'same'})
+
+        clock.return_value = 100
+        request('first')
+        clock.return_value = 159
+        self.assertTrue(request('second')['expected_warm'])
+        self.assertEqual(manager.status()['cache']['last_cached_tokens'], 19000)
+        clock.return_value = 219
+        self.assertTrue(request('first')['cached'])
+        self.assertFalse(manager.status()['cache']['warm'])
+        rotated = request('third')
+        self.assertEqual(rotated['rotation'], 'cache_expired')
+        self.assertEqual(rotated['reused_contracts'], [])
+        self.assertEqual(rotated['idle_seconds'], 60)
+        self.assertIsNone(self.calls[2])
+
+    @patch('orchestrator_sessions.time')
+    def test_batch_groups_and_orders_without_mixing_guards(self, clock):
+        a = self.manager(graph_scope=['a'], graph_guard='head')
+        b = self.manager(graph_scope=['b'])
+        changed = self.manager(graph_scope=['a'], graph_guard='other')
+        clock.return_value = 1
+        self.ask(a, 'first')
+        clock.return_value = 5
+        self.ask(b, 'second')
+        plan = review_batches(enumerate([changed, b, a, b, a, a, None]), 2)
+        self.assertEqual([p['graph_ids'] for p in plan],
+                         [[2, 4], [5], [1, 3], [0], [6]])
+        self.assertFalse(plan[3]['cache']['warm'])
+        with self.assertRaises(ValueError):
+            review_batches([], 0)
+
+    @patch('orchestrator_sessions.time')
+    def test_disable_idle_rotation(self, clock):
+        manager = self.manager(graph_scope=['a'], cache_window_seconds=0)
+        clock.return_value = 10
+        self.ask(manager, 'first')
+        clock.return_value = 50000
+        self.assertTrue(self.ask(manager, 'second')['resumed'])
+        with self.assertRaises(ValueError):
+            self.manager(cache_window_seconds=-1)
 
     def test_restart_and_receipt(self):
         first = self.ask(self.manager(), 'task1')
