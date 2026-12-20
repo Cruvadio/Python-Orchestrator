@@ -200,6 +200,21 @@ def report_text(result):
         model = attempt.get('model', report['model'])
         heading = f'Попытка {number}  ·  {model}  ·  {attempt["worker"]}'
         sections.append((heading, attempt['checks']))
+    quality = report.get('quality')
+    if quality:
+        parts.append(f"\nЛокальное ревью  ·  {quality['level']}")
+        for issue in quality.get('issues', []):
+            parts.append(f"{issue['file']}  ·  {issue['rule']}")
+        for stage in ('probes', 'recheck'):
+            for case in quality.get(stage, []):
+                parts.append(f"{case['function']}  ·  {case['status']}  "
+                             f"{case.get('error', '')}")
+        if quality.get('repair'):
+            state = ('принято' if quality['repair']['accepted']
+                     else 'отклонено')
+            parts.append(f'Локальное исправление  ·  {state}')
+        if quality.get('checks'):
+            sections.append(('После исправления', quality['checks']))
     for heading, checks in sections:
         parts.append(f'\n{heading}')
         for check in checks:
@@ -231,7 +246,7 @@ def stage_labels(model=''):
         'preparing': 'Подготовка', 'baseline': 'Базовые тесты',
         'worker': worker, 'checks': 'Итоговые проверки',
         'retry': 'Повторная попытка', 'retry_checks': 'Повторные проверки',
-        'saving': 'Сохранение',
+        'quality': 'Локальное ревью', 'saving': 'Сохранение',
     }
 
 
@@ -1228,6 +1243,8 @@ class OrchestratorWindow:
     def render_progress(self, stages, outcome=None):
         labels = stage_labels(self.active_model)
         planned = ['worker', 'checks', 'retry', 'retry_checks']
+        if 'quality' in stages:
+            planned.append('quality')
         if self.active_baseline:
             planned.insert(0, 'baseline')
         current = stages[-1] if stages else None

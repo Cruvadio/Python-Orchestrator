@@ -6,7 +6,9 @@ from uuid import uuid4
 
 from fastmcp import Client
 
-from benchmarks.stage14 import FILES, GOAL, HERE, control, fixture, verify_fixture
+from benchmarks.stage14 import (
+    FILES, GOAL, HERE, control, fixture, verify_fixture,
+)
 from benchmarks.run import MODEL
 from orchestrator import read_object
 from orchestrator_mcp import create_server, write_json
@@ -63,7 +65,8 @@ class Stage14Test(unittest.IsolatedAsyncioTestCase):
         ))
         write_json(report, dict(
             id=folder.name, repo='orders', status=status,
-            isolation_image='image', worker_files=files, check_names=['orders'],
+            isolation_image='image', worker_files=files,
+            check_names=['orders'],
             patch_sha256='abc', baseline=dict(status='passed', checks=[]),
             attempts=[dict(worker='passed', checks=[
                 dict(name='orders', status='failed' if status ==
@@ -128,6 +131,18 @@ class Stage14Test(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(start.call_count, 2)
                 self.entry['graph_auto_files'] = list(FILES)
                 self.save()
+                job = self.jobs / run['nodes'][0]['task_id']
+                path = Path(read_object(job / 'status.json')['report_path'])
+                checked = read_object(path)
+                write_json(path, dict(checked, quality=dict(
+                    level='independent', issues=[dict(rule='broad_exception')],
+                )))
+                held = await call('resume_task_graph', **resume)
+                self.assertEqual(held['status'], 'needs_review')
+                self.assertEqual(held['nodes'][0]['quality']['level'],
+                                 'independent')
+                self.assertEqual(start.call_count, 2)
+                write_json(path, checked)
                 run = await call('resume_task_graph', **resume)
                 self.assertEqual(start.call_count, 3)
                 self.finish(run['nodes'][2]['task_id'])

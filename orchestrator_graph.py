@@ -1,5 +1,7 @@
 """Persistent scheduling and isolated bases for reviewed task graphs."""
 
+from hashlib import sha256
+import json
 from pathlib import Path
 from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
@@ -57,6 +59,9 @@ def graph_digest(graph):
             node['task_id'] = group['task_id']
         if group.get('report_path'):
             report = read_object(Path(group['report_path']))
+            if report.get('quality'):
+                from orchestrator_quality import brief
+                node['quality'] = brief(report['quality'])
             attempts = report.get('attempts', [])
             node['attempts'] = len(attempts)
             last = attempts[-1] if attempts else report.get('baseline') or {}
@@ -91,7 +96,16 @@ def graph_digest(graph):
                 requires_review=True)
 
 
-def final_checks(config, graph, directory):
+def review_digest(entry):
+    mapping = entry.get('graph_review_checks', {})
+    if not isinstance(mapping, dict):
+        raise ValueError('Expected graph_review_checks mapping')
+    if mapping:
+        policy = [mapping, entry.get('graph_auto_files', [])]
+        return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+
+def final_checks(config, graph, directory, *, probe=None):
     """Test the union, including changes from independent siblings."""
     settings = read_object(config)
     entry = configured_repositories(settings)[graph['repo']]
@@ -105,6 +119,7 @@ def final_checks(config, graph, directory):
             or config_path(entry['path'], config.parent, 'repo') != repo
             or any(set(node['files']) - set(entry.get('worker_files') or [])
                    for node in graph['groups'])
+            or opts.get('review_digest') != review_digest(entry)
             or check_digest(entry, opts['checks']) != opts['digest']):
         raise ValueError('Graph or configuration changed')
     docker = DockerIsolation(entry['isolation'], run_process)
@@ -115,6 +130,13 @@ def final_checks(config, graph, directory):
             raise ValueError('Docker image changed')
     tip = integrate(repo, base, graph['groups'], directory)
     checks = {k: entry['container_checks'][k] for k in opts['checks']}
+    from orchestrator_graph_review import extra_checks
+    extra = extra_checks(config, graph, entry)
+    if checks.keys() & extra.keys():
+        raise ValueError('Reserved graph check name')
+    checks.update(extra)
+    if probe is not None:
+        checks = {'reproduction': probe}
     return run_baseline(
         repo, tip, directory, directory, checks,
         timeout(settings, 'check_timeout_seconds', 120), env,

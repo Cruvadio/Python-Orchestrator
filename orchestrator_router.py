@@ -77,7 +77,8 @@ def history(settings, path, repo, kind):
                 continue
             stats['samples'] += 1
             checks = attempt.get('checks')
-            if (row['status'] != 'no_changes'
+            if (row['status'] not in ('no_changes', 'boundary_failed',
+                                      'orchestrator_error')
                     and attempt.get('worker') == 'passed' and checks
                     and all(isinstance(c, dict) and c.get('status') == 'passed'
                             for c in checks)):

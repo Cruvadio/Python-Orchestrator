@@ -26,7 +26,9 @@ orchestrator-gui = "orchestrator_gui:main"
 packages = ["isolation", "benchmarks"]
 py-modules = [
     "orchestrator", "orchestrator_mcp", "orchestrator_gui",
-    "orchestrator_router",
+    "orchestrator_router", "orchestrator_index", "orchestrator_quality",
+    "orchestrator_learning",
+    "orchestrator_graph_review",
     "orchestrator_isolation", "orchestrator_stats", "orchestrator_review",
     "orchestrator_context", "orchestrator_batch", "orchestrator_plan",
     "orchestrator_graph", "orchestrator_feedback", "orchestrator_assertions",

@@ -41,12 +41,15 @@ def additions(source, candidate, names):
 
 def classify(report, trusted=False):
     route = (report.get('route') or {}).get('routing', {})
+    level = report.get('quality', {}).get('level', 'local')
+    if level in ('codex', 'blocked'):
+        return 'manual'
     if (route.get('task_type') != 'unit_test' or route.get('risk') != 'low'
             or route.get('complexity') != 'small'
             or (report.get('baseline') or {}).get('status') != 'passed'
             or report['status'] not in ('ready_for_review', 'checks_failed')):
         return 'manual'
-    if trusted and report['status'] == 'ready_for_review':
+    if trusted and level == 'local' and report['status'] == 'ready_for_review':
         return 'local'
     return 'batch'
 
@@ -159,6 +162,8 @@ def verify(config, folder, report, names, manager, retries, *,
         initial = request
         policy = entry.get('auto_review', {})
         trusted = (not previous and scope is None
+                   and report.get('quality', {}).get('level', 'local')
+                   == 'local'
                    and policy.get('skip_independent') is True)
         if trusted:
             try:

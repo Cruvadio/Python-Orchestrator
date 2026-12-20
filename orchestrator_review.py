@@ -256,6 +256,8 @@ def added_tests(before, after, expected, calls):
 
 def automatic_check(repo, entry, folder, report, files, private, expected,
                     apply, commit):
+    if report.get('quality', {}).get('level', 'local') != 'local':
+        raise ValueError('Additional review required by quality checks')
     route = report['route']['routing']
     if (route['task_type'] != 'unit_test' or route['risk'] != 'low'
             or route['complexity'] != 'small' or route.get('pro_review')

@@ -35,6 +35,7 @@ from orchestrator import (
     proxyapi_keyring,
     read_object,
     repository_files,
+    repository_tree,
     required_text,
     resolve_base,
     run_environment,
@@ -43,13 +44,16 @@ from orchestrator import (
     strings,
     tail,
 )
-from orchestrator_context import discover, page, relevant, summary
+from orchestrator_context import page, relevant, summary
+from orchestrator_index import (
+    hint, inspect_file, local_paths, refresh, suggestions,
+)
 from orchestrator_batch import batch, pro_review, template
 from orchestrator_router import (
     SENSITIVE_PATH, assess_route, cloud_allowed, tier_model,
 )
 from orchestrator_plan import decompose
-from orchestrator_graph import Graphs, integrate, graph_digest, final_checks
+from orchestrator_graph import Graphs, integrate, graph_digest, final_checks, review_digest
 from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_sessions import Reviewer
 from orchestrator_audit import batch_audit, verified_dir, verify
@@ -78,6 +82,17 @@ def write_json(path, value):
         try:
             pending.replace(path)
             break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            sleep(0.03)
+
+
+def read_job_status(folder):
+    # Windows may deny opening the destination during atomic replacement.
+    for attempt in range(5):
+        try:
+            return read_object(folder / 'status.json')
         except PermissionError:
             if attempt == 4:
                 raise
@@ -269,7 +284,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
         instructions=(
             'Delegate scoped local coding changes. Use list_repositories to '
             'find allowed repositories. Read get_settings for allowed files, '
-            'checks and model defaults. For discovery use analyze_task. '
+            'checks and model defaults. For discovery use analyze_task, '
+            'then inspect_code for symbols, callers and related tests. '
             'For authorized Flash tasks execute_task handles routing, '
             'baseline, work and checks. Automatic writes require explicit '
             'authorization and repository policy. '
@@ -326,12 +342,12 @@ def create_server(config, jobs, *, allow_file_selection=False,
                            config.parent, 'runs_dir')
 
     def job_status(folder):
-        state = read_object(folder / 'status.json')
+        state = read_job_status(folder)
         process = active.get(folder.name)
         if process is not None and process.poll() is not None:
             active.pop(folder.name, None)
             # The worker may have published its report just before exiting.
-            state = read_object(folder / 'status.json')
+            state = read_job_status(folder)
             if state['state'] in ('queued', 'running'):
                 state = {
                     'state': 'failed',
@@ -393,33 +409,86 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'repositories': repositories,
         }
 
-    def scope(repo, base_ref, files):
+    def scope(repo, base_ref, files, *, index=False):
         settings = read_object(config)
         entry = configured_repositories(settings).get(repo)
         if not entry:
             raise ToolError('Unknown repository')
         path = config_path(entry['path'], config.parent, repo)
-        base, tracked = repository_files(path, base_ref)
-        allowed = set(entry.get('worker_files') or []) & set(tracked)
+        reader = repository_tree if index else repository_files
+        base, tracked = reader(path, base_ref)
+        allowed = (local_paths(entry, tracked) if index else
+                   set(entry.get('worker_files') or []) & set(tracked))
         paths = {p for p in allowed if not SENSITIVE_PATH.search(p)}
         if set(files) - paths:
             raise ToolError('Unavailable, sensitive or unauthorized files')
+        if index:
+            return settings, entry, path, base, {p: tracked[p] for p in paths}
         return settings, entry, path, base, paths
+
+    def indexed(repo, base_ref, files):
+        _, entry, path, base, paths = scope(repo, base_ref, files, index=True)
+        docs, stats = refresh(config.parent / '.orchestrator/index', path,
+                              paths, paths)
+        return entry, base, paths, docs, stats
+
+    @mcp.tool
+    def index_repository(repo: str, base_ref: str = 'HEAD') -> dict:
+        """Refresh local Python metadata within the registered file list."""
+        _, base, _, _, stats = indexed(repo, base_ref, [])
+        return dict(repo=repo, base_ref=base, **stats)
+
+    @mcp.tool
+    def find_symbol(repo: str, name: str, base_ref: str = 'HEAD',
+                    offset: int = 0, limit: int = 20) -> dict:
+        """Find Python definitions by exact short or qualified name."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ToolError('Invalid index page')
+        _, base, _, docs, stats = indexed(repo, base_ref, [])
+        hits = [dict(file=p, **s) for p, doc in docs.items()
+                for s in doc['symbols']
+                if name in (s['name'], s['name'].split('.')[-1])]
+        end = offset + limit
+        return dict(base_ref=base, partial=bool(stats['skipped']),
+                    matches=hits[offset:end],
+                    next_offset=end if end < len(hits) else None)
+
+    @mcp.tool
+    def inspect_code(repo: str, file: str, base_ref: str = 'HEAD',
+                     offset: int = 0, limit: int = 30) -> dict:
+        """Page static definitions, imports, calls, callers and test links."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ToolError('Invalid index page')
+        _, base, _, docs, stats = indexed(repo, base_ref, [file])
+        if file not in docs:
+            raise ToolError('Not an indexable Python file')
+        return dict(base_ref=base, partial=bool(stats['skipped']),
+                    **inspect_file(docs, file, offset, limit))
 
     @mcp.tool
     def analyze_task(repo: str, goal: str, files: list[str] | None = None,
-                     base_ref: str = 'HEAD', limit: int = 10) -> dict:
+                     base_ref: str = 'HEAD', limit: int = 10,
+                     preview_context: bool = False) -> dict:
         """Local suggestions within the allowlist. Files are optional seeds."""
         if not 1 <= limit <= 20:
             raise ToolError('Use limit between 1 and 20')
         required_text(goal, 'goal')
         seeds = set(files or [])
-        _, entry, path, base, paths = scope(repo, base_ref, seeds)
-        return {
+        entry, base, paths, docs, stats = indexed(repo, base_ref, seeds)
+        editable = set(entry.get('worker_files') or []) & paths.keys()
+        if seeds - editable:
+            raise ToolError('Outside worker file selection')
+        docs = {p: d for p, d in docs.items() if p in editable}
+        result = {
             'repo': repo, 'base_ref': base,
             'checks': list(entry.get(check_field(entry), {})),
-            **discover(path, base, paths, goal, seeds, limit),
+            'index': stats,
+            **suggestions(docs, editable, goal, seeds, limit),
         }
+        if preview_context:
+            result['context'] = hint({p: docs[p] for p in sorted(seeds)
+                                      if p in docs}, goal)
+        return result
 
     def prepare_task(repo: str, goal: str, acceptance: list[str],
                      files: list[str], checks: list[str], routing: Assessment,
@@ -622,6 +691,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             field: {name: registered_checks[name] for name in checks},
             'worker_files': worker_files,
             'isolation': repository.get('isolation'),
+            'boundary_checks': repository.get('boundary_checks', {}),
         })
         write_json(folder / 'status.json', {'state': 'queued'})
         options = {'start_new_session': True}
@@ -674,7 +744,45 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Report ID mismatch')
         return folder, report
 
-    def reviewer(repo, *reports):
+    @mcp.tool
+    def get_task_lessons(repo: str, files: list[str], task_type: str,
+                         checks: list[str], goal: str = '',
+                         base_ref: str = 'HEAD') -> dict:
+        """Preview scoped local history and reviewed usage examples."""
+        from orchestrator_learning import lessons
+        settings, entry, path, base, _ = scope(repo, base_ref, files)
+        if not files or not checks or set(checks) - entry.get(check_field(entry), {}).keys():
+            raise ToolError('Select files and configured checks')
+        return lessons(runs_dir(), settings, entry, path, repo, base, files,
+                       checks, task_type, goal)
+
+    @mcp.tool
+    def set_task_learning(task_id: str, patch_sha256: str, enabled: bool,
+                          reviewed: bool = False) -> dict:
+        """Confirm an exact reviewed example or revoke it without applying."""
+        from orchestrator_learning import passed
+        from orchestrator_review import archive
+        with locked_config(config):
+            folder, report = finished(task_id)
+            with locked_config(folder / 'review.json'):
+                if patch_sha256 != report.get('patch_sha256'):
+                    raise ToolError('Patch digest mismatch')
+                if enabled:
+                    if not reviewed or not passed(report):
+                        raise ToolError('Review the exact patch and passing checks first')
+                    receipt = folder / 'applied.json'
+                    if receipt.exists():
+                        archive(folder, report)
+                        if read_object(receipt).get('patch_sha256') != patch_sha256:
+                            raise ToolError('Applied patch mismatch')
+                    else:
+                        review(config, folder, report, graph_base=True)
+                choice = dict(enabled=enabled, patch_sha256=patch_sha256,
+                              base_commit=report['base_commit'])
+                write_json(folder / 'learning.json', choice)
+                return choice
+
+    def reviewer(repo, *reports, graph_scope=None):
         settings = read_object(config)
         entry = configured_repositories(settings).get(repo)
         if not entry:
@@ -687,21 +795,23 @@ def create_server(config, jobs, *, allow_file_selection=False,
         path = config_path(entry['path'], config.parent, repo)
         options = settings.get('reviewer', {})
         return Reviewer(root, repo, path,
+                        graph_scope=graph_scope,
                         model=options.get('model', 'gpt-6.2-sol'),
                         max_turns=options.get('max_turns', 20),
                         context_limit=options.get('context_limit', 100000))
 
     @mcp.tool
-    def get_review_session(repo: str) -> dict:
+    def get_review_session(repo: str, graph_files: list[str] | None = None) -> dict:
         """Show repository reviewer usage and rotation limits without code."""
-        return reviewer(repo).status()
+        return reviewer(repo, graph_scope=graph_files).status()
 
     @mcp.tool
-    def reset_review_session(repo: str, confirm: bool) -> dict:
+    def reset_review_session(repo: str, confirm: bool,
+                             graph_files: list[str] | None = None) -> dict:
         """Detach this reviewer. Preserve prior reports and receipts."""
         if not confirm:
             raise ToolError('Confirm reviewer reset')
-        return reviewer(repo).reset()
+        return reviewer(repo, graph_scope=graph_files).reset()
 
     def prepare_test_review(task_id: str, patch_sha256: str,
                             expected_tests: list[str]) -> dict:
@@ -1119,6 +1229,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         except ToolError as error:
             raise ValueError(str(error)) from error
         if (str(path) != options['path']
+                or options.get('review_digest') != review_digest(entry)
                 or not set(options['checks']).issubset(
                     entry.get(check_field(entry), {}))
                 or check_digest(entry, options['checks'])
@@ -1174,7 +1285,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     or not all(f in allowed for f in node['files'])):
                 continue
             folder, report = finished(node['task_id'])
-            if ((report.get('baseline') or {}).get('status') != 'passed'
+            if (report.get('quality', {}).get('level', 'local') != 'local'
+                    or (report.get('baseline') or {}).get('status') != 'passed'
                     or not report.get('isolation_image')
                     or report['repo'] != graph['repo']
                     or set(report['worker_files']) != set(node['files'])
@@ -1191,6 +1303,58 @@ def create_server(config, jobs, *, allow_file_selection=False,
 
     def tick(graph_id, action=None):
         return graphs.tick(graph_id, graph_status, launch_graph_node, action)
+
+    def checked_graph(graph_id, patch_sha256):
+        from orchestrator_graph_review import validated
+        path = graphs.path(graph_id)
+        graph = read_object(path)
+        if graph['graph_id'] != graph_id or graph['cancelled']:
+            raise ToolError('Graph unavailable')
+        rows = validated(config, graph, finished)
+        if get_task_graph_diff(graph_id)['patch_sha256'] != patch_sha256:
+            raise ToolError('Graph patch changed')
+        return graph, rows, path.parent
+
+    @mcp.tool
+    def review_task_graph(graph_id: str, patch_sha256: str,
+                          authorized: bool = False) -> dict:
+        """Recheck a finished graph. Only authorized=true permits a paid
+        persistent Codex review of disputed groups. Never applies changes."""
+        from orchestrator_graph_review import assess, partition
+        with locked_config(graphs.path(graph_id)):
+            graph, rows, directory = checked_graph(graph_id, patch_sha256)
+            entry = configured_repositories(read_object(config))[graph['repo']]
+            checks = final_checks(config, graph, directory)
+            statuses = {c['name']: c['status'] for c in checks}
+            if not checks or any(c['status'] != 'passed' for c in checks):
+                result = dict(status='checks_failed', checks=statuses,
+                              requires_review=True, patch_sha256=patch_sha256)
+            else:
+                _, disputed = partition(rows, entry, graph, statuses)
+                manager = None
+                if authorized and disputed:
+                    manager = reviewer(
+                        graph['repo'], *(r for _, r, _ in disputed),
+                        graph_scope=[f for n, _, _ in disputed for f in n['files']],
+                    )
+                result = assess(rows, entry, graph, statuses, patch_sha256, manager)
+                result['checks'] = statuses
+            write_json(directory / ('review.json' if authorized else 'preview.json'), result)
+            return result
+
+    @mcp.tool
+    def record_graph_regression(graph_id: str, patch_sha256: str, file: str,
+                                function: str, args: list, expected: object,
+                                reviewed: bool) -> dict:
+        """Save a reviewed JSON counterexample only after it fails in Docker."""
+        from orchestrator_graph_review import register
+        if not reviewed:
+            raise ToolError('Confirm the expected result first')
+        with locked_config(graphs.path(graph_id)):
+            graph, _, directory = checked_graph(graph_id, patch_sha256)
+            return register(config, graph, directory, patch_sha256, dict(
+                file=file, function=function, args=args, expected=expected,
+            ))
 
     @mcp.tool
     def get_task_graph_diff(graph_id: str, offset: int = 0) -> dict:
@@ -1225,6 +1389,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         )
         _, entry, path, _, _ = scope(repo, plan['base_ref'], files)
         opts = dict(checks=checks, risk=risk, flash_only=flash_only,
+                    review_digest=review_digest(entry),
                     path=str(path), digest=check_digest(entry, checks))
         return tick(graphs.create(plan, opts, max_parallel))
 
@@ -1251,6 +1416,16 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     diff = get_task_graph_diff(graph_id)
                     result.update(status='ready_for_review',
                                   patch_sha256=diff['patch_sha256'])
+                    entry = configured_repositories(read_object(config))[graph['repo']]
+                    if auto_accept and entry.get('graph_review_checks'):
+                        from orchestrator_graph_review import assess, validated
+                        rows = validated(config, graph, finished)
+                        verdict = assess(rows, entry, graph, result['checks'],
+                                         diff['patch_sha256'])
+                        result['local'] = verdict['local']
+                        result['disputed'] = verdict['disputed']
+                        if not verdict['requires_review']:
+                            result.update(status='accepted', requires_review=False)
                 else:
                     result['status'] = 'checks_failed'
             except (ValueError, KeyError, OSError, subprocess.SubprocessError):
@@ -1402,6 +1577,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             return result
         runs = report.get('attempts') or [report.get('baseline') or {}]
         attempt = runs[-1]
+        if report.get('quality'):
+            result['quality'] = report['quality']
         result['failed'] = [c['name'] for c in attempt.get('checks', [])
                             if c['status'] != 'passed']
         if result['status'] != 'ready_for_review':

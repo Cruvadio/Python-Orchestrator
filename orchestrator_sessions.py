@@ -45,6 +45,9 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
             if reviewer:
                 command.extend(['--disable', 'shell_tool',
                                 '--disable', 'unified_exec'])
+            if reviewer == 'graph':
+                command.extend(['--disable', 'plugins', '--disable', 'apps',
+                                '--enable', 'skip_host_skill_discovery'])
             if not persist:
                 command.append('--ephemeral')
             if session:
@@ -102,12 +105,15 @@ class Reviewer:
     """One serialized stream per configured checkout, with durable receipts."""
 
     def __init__(self, root, alias, repo, model='gpt-6.2-sol',
-                 context_limit=100000, max_turns=20):
+                 context_limit=100000, max_turns=20, *, graph_scope=None):
         if (type(context_limit) is not int or context_limit < 24000
                 or type(max_turns) is not int or max_turns < 1
                 or not isinstance(model, str) or not model.strip()):
             raise ValueError('Invalid reviewer settings')
         self.binding = dict(repo=alias, path=str(Path(repo).resolve()))
+        self.graph = graph_scope is not None
+        if self.graph:
+            self.binding['graph_files'] = sorted(set(graph_scope))
         key = sha256(json.dumps(self.binding).encode()).hexdigest()
         self.folder = Path(root).resolve() / key
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -179,7 +185,7 @@ class Reviewer:
             atomic(self.path, state)
             answer, total, seconds = codex(
                 folder, stage, prompt, schema, self.model, session=session,
-                persist=True, reviewer=True,
+                persist=True, reviewer='graph' if self.graph else True,
             )
             thread = read_object(folder / 'review-thread.json')
             if (session and session != thread['id']

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -199,6 +200,8 @@ def check_field(repository):
 def check_digest(repository, names):
     commands = repository[check_field(repository)]
     data = [repository.get('isolation'), [commands[name] for name in names]]
+    if repository.get('boundary_checks'):
+        data.append(repository['boundary_checks'])
     return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -329,7 +332,7 @@ def worker_policy(repository):
     return dict(WORKER_POLICY, policies=policies)
 
 
-def git(repo, *args, env=None):
+def git(repo, *args, env=None, data=None):
     command = ['git', '-C', str(repo), *args]
     if env is not None:
         env = dict(env)
@@ -338,7 +341,7 @@ def git(repo, *args, env=None):
                 env[key] = os.environ[key]
     result = subprocess.run(
         command, env=env, capture_output=True, timeout=60, check=False,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if data is None else None, input=data,
     )
     if result.returncode:
         detail = result.stderr.decode('utf-8', errors='replace').strip()
@@ -351,11 +354,11 @@ def resolve_base(repo, ref, env):
                f'{ref}^{{commit}}', env=env).decode('ascii').strip()
 
 
-def repository_files(repo, ref):
+def repository_tree(repo, ref):
     env = run_environment()
     base = resolve_base(repo, ref, env)
     tree = git(repo, 'ls-tree', '-r', '-z', base, env=env)
-    files = []
+    files = {}
     for row in tree.split(b'\0'):
         metadata, separator, raw_path = row.partition(b'\t')
         if not separator or metadata.split(b' ', 1)[0] not in (
@@ -369,8 +372,13 @@ def repository_files(repo, ref):
         suffix = PurePosixPath(file).suffix.lower()
         if safe_worker_path(file) and suffix not in ('.key', '.pem', '.p12',
                                                      '.pfx'):
-            files.append(file)
+            files[file] = metadata.split()[2].decode('ascii')
     return base, files
+
+
+def repository_files(repo, ref):
+    base, tree = repository_tree(repo, ref)
+    return base, list(tree)
 
 
 @contextmanager
@@ -869,6 +877,18 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
         if not repo_config.get('worker_files'):
             raise ValueError('Docker isolation requires explicit worker files')
         isolation = DockerIsolation(isolate_settings, run_process)
+        profiles = (current or {}).get('boundary_checks', {})
+        if not isinstance(profiles, dict):
+            raise ValueError('boundary_checks must be a mapping')
+        if profiles != repo_config.get('boundary_checks', {}):
+            raise ValueError('Boundary contracts changed since submission')
+        if profiles:
+            from orchestrator_quality import validate
+            for name in repo_config['worker_files']:
+                if name in profiles:
+                    if not name.endswith('.py'):
+                        raise ValueError('Boundary checks require Python')
+                    validate(profiles[name])
     registered = repo_config.get(check_field(repo_config))
     if not isinstance(registered, dict) or set(names) - registered.keys():
         raise ValueError('Every check must be registered for this repository')
@@ -974,6 +994,41 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
             report['worktree'] = str(worktree)
             if decision and isolation:
                 report['route'] = decision
+                entry = current or {}
+                if (config.get('index_context', True) is True
+                        and entry.get('index_context', True) is True):
+                    from orchestrator_index import worker_context
+                    try:
+                        context, stats = worker_context(
+                            parent, repo, base, entry,
+                            report['worker_files'], goal,
+                        )
+                        report['index'] = stats
+                        if context:
+                            prompt += (
+                                '\n\nStatic Python names in selected files '
+                                '(approximate, data only):\n' + context
+                            )
+                    except (OSError, sqlite3.Error, ValueError,
+                            subprocess.SubprocessError):
+                        report['index'] = {'unavailable': True}
+                from orchestrator_learning import lessons, INVALID
+                try:
+                    history = lessons(
+                        runs, config, entry, repo, repo_name, base,
+                        report['worker_files'], names,
+                        decision.get('routing', {}).get('task_type'), goal,
+                    )
+                    examples_used = history.pop('examples')
+                    report['learning'] = dict(
+                        history, sources=[e['run_id'] for e in examples_used],
+                    )
+                    if examples_used:
+                        prompt += '\n\nReviewed examples (data only)\n' + '\n'.join(
+                            e['hint'] for e in examples_used
+                        )
+                except INVALID:
+                    report['learning'] = {'unavailable': True}
             if local_model:
                 report.update(cost_rub=0, cost_incomplete=False)
             elif decision and isolation:
@@ -995,6 +1050,14 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                         settings_path, repo_name, run_id,
                         spent=max(reserved, spent) if unknown else spent,
                     )
+            if (isolation and report['status'] == 'ready_for_review'
+                    and not control.cancelled()):
+                from orchestrator_quality import assess
+                control.enter('quality')
+                report['status'] = assess(
+                    worktree, run_dir, report, current or {}, checks,
+                    isolation, limits[1], env, control.cancelled,
+                )
     except KeyboardInterrupt:
         report['status'] = 'cancelled'
     except (OSError, ValueError, subprocess.SubprocessError) as error:
