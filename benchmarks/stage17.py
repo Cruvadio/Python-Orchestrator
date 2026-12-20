@@ -82,10 +82,35 @@ def replay():
 def compare():
     control = read_object(HERE / 'orders-control.json')
     rows = []
+    graph_paths = []
     for number in range(1, 4):
         folder = SERIES / str(number)
         result = read_object(folder / 'summary.json')
         clock = read_object(folder / 'clock.json')
+        graph_paths.append(SERIES / 'jobs-graphs' / clock['graph_id'] / 'graph.json')
+        if result['status'] == 'incomplete' and SERIES == ROOT / 'contracts19':
+            if (
+                clock['key'] != control['key']
+                or clock['graph_id'] != result['graph_id']
+            ):
+                raise ValueError('Different graph')
+            rows.append(
+                {
+                    'number': number,
+                    'nodes': result['nodes'],
+                    'verdict': None,
+                    'graph_seconds': clock['seconds'],
+                    'review_seconds': 0,
+                    'cli_seconds': 0,
+                    'review_status': 'incomplete',
+                    'review_usage': {},
+                    'rubles': result['cost_rub'],
+                    'incomplete': result['cost_incomplete'],
+                    'review_credits': 0,
+                    'review_only_saving_pct': None,
+                }
+            )
+            continue
         path = folder / 'review.json'
         if (
             result['status'] == 'checks_failed'
@@ -157,6 +182,21 @@ def compare():
         if all(r['review_usage'] for r in rows)
         else None,
     }
+    if SERIES == ROOT / 'contracts19':
+        from orchestrator_graph_costs import costs
+
+        totals = costs(graph_paths)
+        if (
+            totals['cost_incomplete']
+            or abs(totals['cli_credits'] - sum(r['review_credits'] for r in rows))
+            > 1e-7
+        ):
+            raise ValueError('Check incomplete billing before comparing')
+        output['acceptance'] = totals
+        per_task = totals['credits_per_completed']
+        output['saving_per_completed_pct'] = (
+            100 * (1 - per_task / control['credits']) if per_task is not None else None
+        )
     paired = SERIES / 'paired' / 'paired.json'
     if paired.exists():
         old = read_object(ROOT / 'learning17' / '1' / 'review.json')
@@ -215,6 +255,10 @@ def prepare(*, focused=False):
         from benchmarks.stage18 import install_policy
 
         install_policy(config, settings['repositories']['orders'])
+        if SERIES == ROOT / 'contracts19':
+            settings['repositories']['orders']['graph_shared_regressions'] = [
+                '62e5afc606c418b66d752e21bda114811fb95cef1c2d76762081985443088e3a'
+            ]
     if not config.exists():
         save(config, settings)
     if read_object(config) != settings:
@@ -305,7 +349,22 @@ async def run(action, number, decisions, *, focused=False):
                         decision='accepted',
                         patch_sha256=row['patch_sha256'],
                     )
-        if action in ('flash', 'release'):
+        if action == 'retry':
+            if SERIES != ROOT / 'contracts19' or len(decisions) != 1:
+                raise ValueError('Specify the failed task ID for the contracts series')
+            (node,) = [n for n in result['nodes'] if n.get('task_id') == decisions[0]]
+            if node['state'] != 'failed' or node.get('previous_tasks'):
+                raise ValueError('Not an eligible first failure')
+            (folder / 'retry-submitted').touch(exist_ok=False)
+            save(folder / 'before-retry.json', result)
+            await call(
+                'retry_graph_node',
+                graph_id=clock['graph_id'],
+                node_id=node['id'],
+                task_id=node['task_id'],
+                authorized=True,
+            )
+        if action in ('flash', 'release', 'retry'):
             result = await call(
                 'resume_task_graph',
                 graph_id=clock['graph_id'],
@@ -339,6 +398,29 @@ async def run(action, number, decisions, *, focused=False):
             if sha256(text.encode()).hexdigest() != result['patch_sha256']:
                 raise ValueError('Changed graph')
             (folder / 'changes.patch').write_bytes(text.encode())
+            return
+        if (
+            action == 'confirm'
+            and SERIES == ROOT / 'contracts19'
+            and result['status'] == 'incomplete'
+            and 'reviewed-parents' in decisions
+        ):
+            accepted = {}
+            for node, row, _ in reports(result):
+                name = row['worker_files'][0].split('.')[0]
+                if (
+                    node['state'] == 'accepted'
+                    and name in ('amounts', 'duplicates')
+                    and name in decisions
+                ):
+                    accepted[name] = await call(
+                        'set_task_learning',
+                        task_id=node['task_id'],
+                        patch_sha256=row['patch_sha256'],
+                        enabled=True,
+                        reviewed=True,
+                    )
+            save(folder / 'confirmed.json', accepted)
             return
         data = (folder / 'changes.patch').read_bytes()
         if (
@@ -418,12 +500,15 @@ async def run(action, number, decisions, *, focused=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--focused', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--focused', action='store_true')
+    mode.add_argument('--contracts', action='store_true')
     parser.add_argument(
         'action',
         choices=[
             'preview',
             'flash',
+            'retry',
             'release',
             'review',
             'confirm',
@@ -434,10 +519,10 @@ if __name__ == '__main__':
     parser.add_argument('number', type=int, choices=[1, 2, 3], nargs='?')
     parser.add_argument('decisions', nargs='*')
     opts = parser.parse_args()
-    if opts.focused:
+    if opts.focused or opts.contracts:
         if opts.action == 'replay':
             parser.error('Use python -m benchmarks.stage18 to replay')
-        SERIES = ROOT / 'focused18'
+        SERIES = ROOT / ('contracts19' if opts.contracts else 'focused18')
     if opts.action == 'replay':
         replay()
     elif opts.action == 'compare':
@@ -445,4 +530,11 @@ if __name__ == '__main__':
     elif opts.number is None:
         parser.error('Round number required')
     else:
-        asyncio.run(run(opts.action, opts.number, opts.decisions, focused=opts.focused))
+        asyncio.run(
+            run(
+                opts.action,
+                opts.number,
+                opts.decisions,
+                focused=opts.focused or opts.contracts,
+            )
+        )
