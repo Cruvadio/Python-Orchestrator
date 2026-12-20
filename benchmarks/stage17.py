@@ -271,7 +271,7 @@ def compare():
     print(output)
 
 
-def prepare(*, focused=False):
+def prepare(*, focused=False, joint=False):
     receipt = read_object(HERE / 'orders-control.json')
     docker = DockerIsolation({'backend': 'docker'}, run_process)
     docker.verify_image()
@@ -318,6 +318,17 @@ def prepare(*, focused=False):
             }:
                 raise ValueError('Unexpected verified regressions')
         install_policy(config, settings['repositories']['orders'], seeds=seeds)
+        if joint:
+            from orchestrator_quality import decimal_proof
+
+            entry = settings['repositories']['orders']
+            entry['graph_review_checks']['amounts.py'] = decimal_proof(
+                'amounts.py', PROFILE
+            )
+            settings['reviewer'] = {
+                'joint': True, 'adaptive_cache': True, 'effort': 'auto',
+                'batch_size': 10,
+            }
         if SERIES.name in TRACKED:
             settings['repositories']['orders']['graph_shared_regressions'] = [
                 '62e5afc606c418b66d752e21bda114811fb95cef1c2d76762081985443088e3a'
@@ -424,8 +435,8 @@ else:
             raise ValueError('Independent audit failed')
 
 
-async def run(action, number, decisions, *, focused=False):
-    config, receipt = prepare(focused=focused)
+async def run(action, number, decisions, *, focused=False, joint=False):
+    config, receipt = prepare(focused=focused, joint=joint)
     folder = SERIES / str(number)
     folder.mkdir(exist_ok=True)
     args = {
@@ -465,7 +476,8 @@ async def run(action, number, decisions, *, focused=False):
                 return
             if (
                 number > 1
-                and not (SERIES / str(number - 1) / 'confirmed.json').exists()
+                and not (SERIES / str(number - 1) /
+                         ('audit-passed' if joint else 'confirmed.json')).exists()
             ):
                 raise ValueError('Review the previous graph first')
             (folder / 'submitted').touch(exist_ok=False)

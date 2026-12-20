@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import codecs
+from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from getpass import GetPassWarning, getpass
 import json
@@ -878,12 +879,16 @@ def create_server(config, jobs, *, allow_file_selection=False,
         path = config_path(entry['path'], config.parent, repo)
         options = settings.get('reviewer', {})
         guard = None
+        effort = 'medium'
         if graph is not None:
-            from orchestrator_sessions import graph_session_binding
+            from orchestrator_sessions import graph_effort, graph_session_binding
+            effort = graph_effort(graph, disputed, options.get('effort', 'medium'))
             graph_scope, guard = graph_session_binding(
                 graph, disputed, options.get('graph_session_scope', 'graph'),
             )
         return Reviewer(root, repo, path,
+                        effort=effort,
+                        adaptive_cache=options.get('adaptive_cache', False),
                         graph_scope=graph_scope, graph_guard=guard,
                         cache_window_seconds=options.get('cache_window_seconds', 600),
                         model=options.get('model', 'gpt-6.2-sol'),
@@ -1439,9 +1444,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Graph patch changed')
         return graph, rows, path.parent
 
-    def review_one(graph_id, patch_sha256, authorized, *, planned=None):
+    def review_one(graph_id, patch_sha256, authorized, *, planned=None, queue=None):
         from orchestrator_graph_review import assess, partition, node_contract
-        with locked_config(graphs.path(graph_id)):
+        with (locked_config(graphs.path(graph_id)) if queue is None else nullcontext()):
             graph, rows, directory = checked_graph(graph_id, patch_sha256)
             entry = configured_repositories(read_object(config))[graph['repo']]
             checks = final_checks(config, graph, directory)
@@ -1464,15 +1469,20 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     for n, _, _ in disputed
                 } if manager else None
                 result = assess(rows, entry, graph, statuses, patch_sha256, manager,
-                                contracts=contracts)
+                                contracts=contracts, queue=queue)
                 result['checks'] = statuses
-                if result.get('review'):
-                    from orchestrator_graph_review import verify_counterexamples
-                    verify_counterexamples(config, graph, directory, entry, result)
-            write_json(directory / ('review.json' if authorized else 'preview.json'), result)
-            if authorized or result['status'] != 'needs_review':
-                record(directory, graph, result, write_json)
+                if queue is not None and result['status'] == 'needs_review':
+                    return result
+            store_verdict(graph, directory, entry, result, authorized)
             return result
+
+    def store_verdict(graph, directory, entry, result, authorized):
+        if result.get('review'):
+            from orchestrator_graph_review import verify_counterexamples
+            verify_counterexamples(config, graph, directory, entry, result)
+        write_json(directory / ('review.json' if authorized else 'preview.json'), result)
+        if authorized or result['status'] != 'needs_review':
+            record(directory, graph, result, write_json)
 
     @mcp.tool
     def review_task_graph(graph_id: str, patch_sha256: str,
@@ -1512,16 +1522,32 @@ def create_server(config, jobs, *, allow_file_selection=False,
 
         options = read_object(config).get('reviewer', {})
         batches = review_batches(candidates.items(), options.get('batch_size', 8))
+        joint = options.get('joint', False)
+        if type(joint) is not bool:
+            raise ToolError('Expected boolean reviewer.joint')
         results = {}
         if authorized:
+            from orchestrator_graph_review import joint_reviews
             for group in batches:
-                for graph_id in group['graph_ids']:
-                    manager = candidates[graph_id]
-                    results[graph_id] = review_one(
-                        graph_id, patches[graph_id], True,
-                        planned=manager.batch_key() if manager else (),
-                    )
+                with ExitStack() as locks:
+                    queue = [] if joint else None
+                    if joint:
+                        for key in sorted(group['graph_ids']):
+                            locks.enter_context(locked_config(graphs.path(key)))
+                    for graph_id in group['graph_ids']:
+                        manager = candidates[graph_id]
+                        results[graph_id] = review_one(
+                            graph_id, patches[graph_id], True, queue=queue,
+                            planned=manager.batch_key() if manager else (),
+                        )
+                    for result in joint_reviews(queue or []):
+                        key = result['graph_id']
+                        path = graphs.path(key)
+                        graph = read_object(path)
+                        entry = configured_repositories(read_object(config))[graph['repo']]
+                        store_verdict(graph, path.parent, entry, result, True)
         return {
+            'joint': joint,
             'batches': batches, 'results': results, 'usage': review_usage(results),
             'max_cli_calls': sum(m is not None for m in candidates.values()),
         }

@@ -17,8 +17,10 @@ def save(path, data):
 
 
 def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
-          reviewer=False):
+          reviewer=False, effort='medium'):
     """Keep sessions private by default. Resume only this folder's own ID."""
+    if effort not in ('low', 'medium', 'high'):
+        raise ValueError('Invalid review effort')
     thread = path / 'review-thread.json'
     if session is not None:
         if not persist or read_object(thread) != dict(id=session, model=model):
@@ -26,12 +28,13 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
         if str(UUID(session)) != session:
             raise ValueError('Invalid session ID')
     shape = path / f'{stage}-schema.json'
-    save(shape, {
-        'type': 'object', 'properties': {
-            key: {'type': value} for key, value in schema.items()
-        },
-        'required': list(schema), 'additionalProperties': False,
-    })
+    if schema is not None:
+        save(shape, {
+            'type': 'object', 'properties': {
+                key: {'type': value} for key, value in schema.items()
+            },
+            'required': list(schema), 'additionalProperties': False,
+        })
     result = path / f'{stage}-result.json'
     started = monotonic()
     with (path / f'{stage}.jsonl').open('wb') as stdout:
@@ -39,7 +42,7 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
             command = [
                 'codex', 'exec', '--ignore-user-config',
                 '--skip-git-repo-check', '--sandbox', 'read-only',
-                '-c', 'model_reasoning_effort="medium"', '--model', model,
+                '-c', f'model_reasoning_effort="{effort}"', '--model', model,
                 '--json', '--cd', str(path),
             ]
             if reviewer:
@@ -52,8 +55,9 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
                 command.append('--ephemeral')
             if session:
                 command.append('resume')
-            command.extend(['--output-schema', str(shape),
-                            '--output-last-message', str(result)])
+            if schema is not None:
+                command.extend(['--output-schema', str(shape)])
+            command.extend(['--output-last-message', str(result)])
             if session:
                 command.append(session)
             subprocess.run([*command, '-'], input=prompt.encode('utf-8'),
@@ -66,7 +70,8 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
             raise ValueError('Unexpected Codex session')
         save(thread, dict(id=started_ids[0], model=model))
     duration = round(monotonic() - started, 2)
-    return read_object(result), codex_usage(path, stage), duration
+    answer = read_object(result) if schema is not None else result.read_text(encoding='utf8')
+    return answer, codex_usage(path, stage), duration
 
 
 def events(path, stage):
@@ -136,6 +141,19 @@ def compact_requirements(prompt, contracts, known):
     return compact, reused
 
 
+def graph_effort(graph, disputed, option):
+    if option != 'auto':
+        return option
+    if graph['options']['risk'] != 'low':
+        return 'high'
+    if all(n['task_type'] in ('unit_test', 'small_fix')
+           and not n.get('depends_on') and len(r['attempts']) == 1
+           and (r.get('quality') or {}).get('level') == 'local'
+           for n, r, _ in disputed):
+        return 'low'
+    return 'medium'
+
+
 def review_batches(candidates, batch_size):
     """Keep compatible turns adjacent, serving expiring sessions first."""
     if type(batch_size) is not int or not 1 <= batch_size <= 32:
@@ -168,8 +186,8 @@ def review_batches(candidates, batch_size):
 
 def review_usage(results):
     """Count only fresh CLI calls, never usage from a saved receipt."""
-    turns = [r['review'] for r in results.values()
-             if r.get('review') and not r['review'].get('cached')]
+    turns = {(t['generation'], t['turn']): t for r in results.values()
+             if (t := r.get('review')) and not t.get('cached')}.values()
     tokens = sum(t['usage']['input_tokens'] for t in turns)
     cached = sum(t['usage'].get('cached_input_tokens', 0) for t in turns)
     return {
@@ -186,10 +204,13 @@ class Reviewer:
 
     def __init__(self, root, alias, repo, model='gpt-6.2-sol',
                  context_limit=100000, max_turns=20, *, graph_scope=None,
-                 graph_guard=None, cache_window_seconds=600):
+                 graph_guard=None, cache_window_seconds=600, adaptive_cache=False,
+                 effort='medium'):
         if (type(context_limit) is not int or context_limit < 24000
                 or type(max_turns) is not int or max_turns < 1
                 or type(cache_window_seconds) is not int or cache_window_seconds < 0
+                or type(adaptive_cache) is not bool
+                or effort not in ('low', 'medium', 'high')
                 or not isinstance(model, str) or not model.strip()):
             raise ValueError('Invalid reviewer settings')
         self.binding = dict(repo=alias, path=str(Path(repo).resolve()))
@@ -207,20 +228,25 @@ class Reviewer:
         self.limit = context_limit
         self.max_turns = max_turns
         self.window = cache_window_seconds
+        self.adaptive = adaptive_cache
+        self.effort = effort
 
     def batch_key(self):
-        return self.folder, self.model, self.graph_guard
+        return self.folder, self.model, self.graph_guard, self.effort
 
     def cache_status(self, state, now):
         last = state.get('last_turn_at')
         age = now - last if last is not None else None
-        remaining = max(0, self.window - age) if age is not None and age >= 0 else 0
+        window = self.window
+        if self.adaptive and window and state.get('base_window') == window:
+            window = state.get('learned_window', window)
+        remaining = max(0, window - age) if age is not None and age >= 0 else 0
         compatible = (state.get('session') and not state.get('pending')
                       and state['model'] == self.model
                       and (not self.graph_guard or state.get('graph_guard') == self.graph_guard)
                       and state['turns'] < self.max_turns
                       and state['context'] + 4096 < self.limit)
-        return dict(warm=bool(compatible and remaining), window_seconds=self.window,
+        return dict(warm=bool(compatible and remaining), window_seconds=window,
                     remaining_seconds=int(remaining) if compatible else 0,
                     idle_seconds=int(age) if age is not None else None,
                     last_cached_tokens=state.get('last_cached_tokens'),
@@ -254,6 +280,8 @@ class Reviewer:
     def run(self, request_id, prompt, schema, *, contracts=None):
         def encode(text):
             fields = [self.model, request_id, text, schema]
+            if self.effort != 'medium':
+                fields.append(self.effort)
             if self.graph_guard:
                 fields.append(self.graph_guard)
             return json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()
@@ -278,11 +306,15 @@ class Reviewer:
                 reason = 'new'
             elif state['model'] != self.model:
                 reason = 'model_changed'
+            elif state.get('effort', 'medium') != self.effort:
+                reason = 'effort_changed'
             elif state.get('graph_guard') != self.graph_guard:
                 reason = 'graph_changed'
             elif state['turns'] >= self.max_turns:
                 reason = 'max_turns'
-            elif self.graph and self.window and not cache['warm']:
+            elif (self.graph and self.window and not cache['warm']
+                  and (not self.adaptive or state['context'] >= 20000
+                       or state.get('cache_misses', 0) >= 2)):
                 reason = ('context_limit' if state['context'] + 4096 >= self.limit
                           else 'cache_expired')
             else:
@@ -312,6 +344,7 @@ class Reviewer:
             answer, total, seconds = codex(
                 folder, stage, prompt, schema, self.model, session=session,
                 persist=True, reviewer='graph' if self.graph else True,
+                **({'effort': self.effort} if self.effort != 'medium' else {}),
             )
             thread = read_object(folder / 'review-thread.json')
             if (session and session != thread['id']
@@ -321,12 +354,25 @@ class Reviewer:
             if (set(answer) != set(schema)
                     or not all(isinstance(v, str) for v in answer.values())):
                 raise ValueError('Invalid reviewer response')
-            state.update(session=thread['id'], turns=state['turns'] + 1,
+            if self.adaptive and self.window:
+                window = cache['window_seconds']
+                idle = cache['idle_seconds']
+                if session and idle is not None and 'cached_input_tokens' in usage:
+                    ratio = usage['cached_input_tokens'] / usage['input_tokens']
+                    if ratio >= 0.8:
+                        window = max(window, min(4 * self.window, idle + 1))
+                        state['cache_misses'] = 0
+                    elif ratio < 0.1:
+                        window = max(1, min(window, max(self.window // 4, idle // 2)))
+                        state['cache_misses'] = state.get('cache_misses', 0) + 1
+                state.update(base_window=self.window, learned_window=window)
+            state.update(session=thread['id'], effort=self.effort, turns=state['turns'] + 1,
                          last_turn_at=time(), last_input_tokens=usage['input_tokens'],
                          last_cached_tokens=usage.get('cached_input_tokens'),
                          usage=total, context=usage['input_tokens']
                          + usage['output_tokens'])
             result = dict(answer=answer, usage=usage, seconds=seconds,
+                          effort=self.effort,
                           idle_seconds=cache['idle_seconds'],
                           expected_warm=cache['warm'],
                           generation=generation, turn=state['turns'],

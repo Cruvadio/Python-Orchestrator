@@ -11,6 +11,60 @@ from orchestrator import git, run_checks, safe_worker_path, tail
 
 
 MAX_SOURCE = 256 * 1024
+
+
+def decimal_proof(file, profile):
+    """Build an opt-in graph_review_checks command for the decimal_cents contract."""
+    validate(profile)
+    if (profile['kind'] != 'decimal_cents' or not file.endswith('.py')
+            or not file[:-3].isidentifier()):
+        raise ValueError('Expected a top-level Python module')
+    return ['python', '-X', 'int_max_str_digits=640', '-c',
+            f"module={file[:-3]!r}\nname={profile['function']!r}\n"
+            f"digits={profile.get('digits', 4501)}\n" + DECIMAL_PROOF]
+
+
+# Runs only in the isolated checkout. The mutant must be killed by the same oracle.
+DECIMAL_PROOF = """
+import ast
+from pathlib import Path
+tree = ast.parse(Path(module + '.py').read_bytes())
+fn, = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == name]
+args = fn.args
+assert len(args.posonlyargs + args.args) == 1
+assert not (args.vararg or args.kwarg or args.kwonlyargs or args.defaults)
+assert not any(isinstance(n, ast.Constant) and type(n.value) is float
+               or isinstance(n, ast.Name) and n.id == 'float' for n in ast.walk(tree))
+
+def verify(convert):
+    for sign, factor in [('', 1), ('-', -1), ('+', 1)]:
+        for separator in '.,':
+            for whole in (0, 1, 999, 10000000000000001):
+                for frac in (0, 4, 5, 6, 14, 15, 994, 995, 999):
+                    raw = f' {sign}00{whole}{separator}{frac:03}0 '
+                    actual = convert(raw)
+                    assert type(actual) is int
+                    assert actual == factor * (whole * 100 + (frac + 5) // 10)
+    for raw in (None, 1, True, '', '+', '1.', '.5', '1e3', '1_2', '1,2.3', '１２'):
+        try:
+            convert(raw)
+        except ValueError:
+            continue
+        raise AssertionError('invalid input accepted')
+    assert convert('-' + '9' * digits + '.995') == -(10 ** (digits + 2))
+    assert convert('1' + '0' * (digits - 1)) == 10 ** (digits + 1)
+
+convert = getattr(__import__(module), name)
+verify(convert)
+try:
+    verify(lambda value: abs(convert(value)))
+except AssertionError:
+    pass
+else:
+    raise AssertionError('sign mutant survived')
+"""
+
+
 HELPER = '_bounded_decimal_integer'
 HIGH = {'dynamic_code', 'silent_exception', 'mutable_default',
         'digit_limit', 'unreadable_python', 'syntax_error'}
