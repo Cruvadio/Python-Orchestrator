@@ -33,7 +33,7 @@ def extended(entry):
     }
 
 
-def install_policy(config, entry):
+def install_policy(config, entry, *, seeds=None):
     extended(entry)
     source = read_object(SERIES / 'stage18.json')
     case = source['case']
@@ -53,9 +53,14 @@ def install_policy(config, entry):
             'patch_sha256': failed['patch_sha256'],
         }
     }
+    if seeds:
+        data.update(seeds)
     if not path.exists():
         save(path, data)
-    if read_object(path) != data:
+    current = read_object(path)
+    if any(current.get(key) != value for key, value in data.items()) or (
+        not seeds and current != data
+    ):
         raise ValueError('Unexpected regression registry')
 
 
@@ -72,14 +77,16 @@ async def focused_review(call, folder, result, rows):
     elapsed = monotonic() - start
     save(folder / 'focused.json', answer)
     turn = answer.get('review', {})
-    if not turn and answer['status'] != 'checks_failed':
+    if not turn and answer['status'] not in ('checks_failed', 'accepted'):
         raise ValueError('Missing review')
     usage = turn.get('usage', {})
     verdict = {}
     for node, row, _ in rows:
         key = node['id']
         verdict[row['worker_files'][0].split('.')[0]] = (
-            key in answer.get('local', []) or turn.get('answer', {}).get(key) == 'PASS'
+            key in answer.get('local', [])
+            or key in answer.get('reused', [])
+            or turn.get('answer', {}).get(key) == 'PASS'
         )
     metrics = {
         'usage': usage,

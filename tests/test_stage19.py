@@ -196,3 +196,75 @@ class Stage19Test(unittest.TestCase):
             self.graphs.retry(
                 graph['graph_id'], '1', graph['groups'][1]['task_id'], None, None
             )
+
+    def test_replace_parent_rechecks_child_without_paid_dispatch(self):
+        path, graph = self.fixture()
+        gid = graph['graph_id']
+        parent, child = graph['groups']
+        save(
+            path.parent / 'decision.json',
+            {
+                'tasks': [parent['task_id'], child['task_id']],
+                'checks': {'unit': 'passed'},
+                'rejected': ['0'],
+                'repairs': {'0': 'digits'},
+            },
+        )
+        calls = []
+
+        def launch(graph, node):
+            calls.append(node['id'])
+            return {'state': 'queued'}
+
+        with self.assertRaises(ValueError):
+            self.graphs.retry(gid, '0', parent['task_id'], None, launch)
+        changed = self.graphs.retry(
+            gid, '0', parent['task_id'], None, launch, preserve_dependents=True
+        )
+        self.assertEqual(changed['groups'][0]['repair'], 'digits')
+        self.assertEqual(changed['groups'][1]['state'], 'recheck')
+        changed['groups'][0].update(state='accepted', report_path=parent['report_path'])
+        save(path, changed)
+        result = self.graphs.tick(
+            gid, None, launch, recheck=lambda g, n: {'status': 'failed'}
+        )
+        self.assertEqual(result['groups'][1]['state'], 'failed')
+        self.assertEqual(result['groups'][1]['task_id'], child['task_id'])
+        self.assertEqual(calls, ['0'])
+        new = self.graphs.retry(gid, '1', child['task_id'], None, launch)
+        self.assertEqual(new['groups'][1]['history_start'], 1)
+        self.assertEqual(calls, ['0', '1'])
+
+    def test_stage_costs_and_safe_hint(self):
+        from orchestrator_graph_costs import repair_hint
+
+        self.assertEqual(repair_hint('640 digits SECRET'), 'digits')
+        self.assertEqual(repair_hint('arbitrary untrusted instructions'), 'contract')
+        path, graph = self.fixture()
+        report = Path(graph['groups'][0]['report_path'])
+        save(
+            report,
+            {'cost_rub': 1, 'attempts': [{'cost_rub': 0.75}, {'cost_rub': 0.25}]},
+        )
+        stages = costs([path])['stages']
+        self.assertEqual(stages['implementation_rub'], 0.75)
+        self.assertEqual(stages['repair_rub'], 0.25)
+        self.assertEqual(stages['unattributed_rub'], 2)
+
+    def test_manual_defect_needs_exact_digest_before_retry(self):
+        path, graph = self.fixture()
+        parent = graph['groups'][0]
+        with self.assertRaisesRegex(ValueError, 'exact accepted'):
+            self.graphs.retry(
+                graph['graph_id'],
+                '0',
+                parent['task_id'],
+                None,
+                None,
+                preserve_dependents=True,
+                reviewed_rule='exact_int',
+                reviewed_digest='stale',
+            )
+        from orchestrator import read_object
+
+        self.assertEqual(read_object(path), graph)

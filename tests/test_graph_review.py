@@ -20,7 +20,10 @@ class ReviewTest(unittest.TestCase):
     def test_status_read_during_replace(self):
         from orchestrator_mcp import read_job_status
 
-        with patch('orchestrator_mcp.sleep'), patch('orchestrator_mcp.read_object') as read:
+        with (
+            patch('orchestrator_mcp.sleep'),
+            patch('orchestrator_mcp.read_object') as read,
+        ):
             read.side_effect = [PermissionError(), {'state': 'finished'}]
             self.assertEqual(read_job_status(self.root)['state'], 'finished')
             read.reset_mock()
@@ -90,6 +93,18 @@ class ReviewTest(unittest.TestCase):
             self.evaluate(manager)
         manager.run.assert_not_called()
 
+    def test_adaptive_checks_actual_model(self):
+        self.graph['options'].update(flash_only=False, allow_pro_on_repeat=True)
+        self.rows[0][1]['attempts'][0]['model'] = (
+            'proxyapi/deepseek/deepseek-v4.1-flash-1214'
+        )
+        self.rows[1][1]['attempts'][0]['model'] = (
+            'proxyapi/deepseek/deepseek-v4-pro-0813'
+        )
+        self.assertEqual(self.evaluate()['local'], ['one.py'])
+        self.rows[0][1]['escalation'] = {'attempt': 1}
+        self.assertEqual(self.evaluate()['local'], [])
+
     def test_partial_review_filters_and_checks_answers(self):
         self.rows[1][1]['quality'].update(level='codex')
         self.assertEqual(self.evaluate()['local'], ['one.py'])
@@ -121,6 +136,17 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate(manager)
         manager.run.assert_not_called()
+
+    def test_local_dependency_contract_without_its_patch(self):
+        self.rows[1][0]['depends_on'] = ['one.py']
+        self.rows[1][1]['quality']['level'] = 'codex'
+        manager = Mock()
+        manager.run.return_value = {'answer': {'two.py': 'PASS'}}
+        self.evaluate(manager)
+        prompt = manager.run.call_args.args[1]
+        self.assertIn('Fix one.py', prompt)
+        self.assertNotIn('diff one.py', prompt)
+        self.assertIn('diff two.py', prompt)
 
     def test_registry(self):
         def probe(config, graph, folder, *, probe):
@@ -184,6 +210,7 @@ class ReviewTest(unittest.TestCase):
             self.graph['graph_id'] = 'another'
             result = self.evaluate(session(['two.py']))
         self.assertTrue(result['review']['resumed'])
+        self.assertEqual(result['review']['reused_contracts'], ['two.py'])
         self.assertEqual(result['review']['usage']['input_tokens'], 20000)
         self.assertEqual(len(calls), 2)
         self.assertIn('skip_host_skill_discovery', calls[0])

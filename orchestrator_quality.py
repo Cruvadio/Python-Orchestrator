@@ -212,7 +212,7 @@ def run_probes(tree, folder, profiles, stage, isolation, limit, env,
         (folder / (stem + '.py')).write_text(script, encoding='utf8')
         log = folder / (stem + '.log')
         status, code = isolation.run_check(
-            ['python', '-I', '-c', script], tree, log, limit, env, cancelled,
+            ['python', '-I', '-X', 'int_max_str_digits=640', '-c', script], tree, log, limit, env, cancelled,
         )
         result = dict(file=name, function=profile['function'], status=status,
                       log=log.name)

@@ -715,6 +715,7 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
                 'field names or use introspection.\n' + json.dumps(hints)
             )
     initial = prompt
+    prior_spend = Decimal(0)
     for number in range(1, attempts + 1):
         if control.cancelled():
             return 'cancelled'
@@ -754,6 +755,9 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             return 'cancelled'
         if route and not model.startswith('ollama/'):
             spent, unknown, stopped = task_charges(run_dir)
+            if not unknown:
+                attempt['cost_rub'] = float(spent - prior_spend)
+                prior_spend = spent
             isolation.remaining = Decimal(report['reserved_rub']) - spent
             if unknown:
                 return 'cost_unknown'
@@ -848,6 +852,11 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
                 initial, feedback, run_dir, include_output=isolation is None,
             )
             if any(c['status'] == 'failed' for c in attempt.get('regressions', [])):
+                from orchestrator_graph_costs import HINTS
+                for check in attempt['regressions']:
+                    hint=report.get('regression_hints',{}).get(check['name'])
+                    if check['status']=='failed' and hint:
+                        prompt+='\n'+HINTS[hint]
                 prompt += ('\nA regression returned a different result or raised an '
                            'exception. Fix only this package. Match required examples '
                            'without adding new validation rules.')
@@ -1074,6 +1083,12 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                     report['allow_pro_on_repeat'] = task.get('allow_pro_on_repeat') is True
                     case_context = dict(case_rows=rows, approved_cases=approved, failure_history=history)
                     report['regression_ids'] = list(regression_checks)
+                    for label,cmd in regression_checks.items():
+                        example=json.loads(cmd[-1])
+                        if 'int_subclass' in example and example.get('raises')=='ValueError':
+                            report.setdefault('regression_hints',{})[label]='exact_int'
+                        elif example.get('digit_limit')==640:
+                            report.setdefault('regression_hints',{})[label]='digits'
                     report['shared_examples'] = list(contract['examples'])
                     if contract['limits'] or contract['examples'] or approved:
                         prompt += ('\n\nMandatory limits and input/output examples. '

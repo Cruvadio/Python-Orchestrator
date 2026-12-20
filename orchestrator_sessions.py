@@ -101,17 +101,53 @@ def atomic(path, value):
     temp.replace(path)
 
 
+def graph_session_binding(graph, disputed, mode='graph'):
+    """Choose the conversation boundary separately from the patches sent this turn."""
+    if mode not in ('graph', 'disputed'):
+        raise ValueError('Expected graph or disputed for reviewer.graph_session_scope')
+    groups = graph['groups'] if mode == 'graph' else [n for n, _, _ in disputed]
+    files = sorted({name for node in groups for name in node['files']})
+    if not files:
+        raise ValueError('Empty graph review scope')
+    # Never carry contracts across a change of policy, base or dependency structure.
+    # Task IDs, attempt counters and patch hashes vary between reviews of the same job.
+    structure = [(n['id'], sorted(n['files']), sorted(n['depends_on']))
+                 for n in graph['groups']]
+    boundary = [mode, graph['base_ref'], graph['options'], sorted(structure)]
+    guard = sha256(json.dumps(boundary, sort_keys=True).encode()).hexdigest()
+    return files, guard
+
+
+def compact_requirements(prompt, contracts, known):
+    if not contracts or not known:
+        return prompt, []
+    prefix, data = prompt.split('\n', 1)
+    packets = json.loads(data)
+    reused = []
+    for group, signature in contracts.items():
+        if known.get(group) == signature:
+            packets[group]['requirements'] = 'Unchanged.'
+            reused.append(group)
+    if not reused:
+        return prompt, []
+    compact = prefix + '\n' + json.dumps(packets, ensure_ascii=False, separators=(',', ':'))
+    if len(compact.encode()) >= len(prompt.encode()):
+        return prompt, []
+    return compact, reused
+
+
 class Reviewer:
     """One serialized stream per configured checkout, with durable receipts."""
 
     def __init__(self, root, alias, repo, model='gpt-6.2-sol',
-                 context_limit=100000, max_turns=20, *, graph_scope=None):
+                 context_limit=100000, max_turns=20, *, graph_scope=None, graph_guard=None):
         if (type(context_limit) is not int or context_limit < 24000
                 or type(max_turns) is not int or max_turns < 1
                 or not isinstance(model, str) or not model.strip()):
             raise ValueError('Invalid reviewer settings')
         self.binding = dict(repo=alias, path=str(Path(repo).resolve()))
         self.graph = graph_scope is not None
+        self.graph_guard = graph_guard
         if self.graph:
             self.binding['graph_files'] = sorted(set(graph_scope))
         key = sha256(json.dumps(self.binding).encode()).hexdigest()
@@ -139,16 +175,23 @@ class Reviewer:
                     active=bool(state.get('session')),
                     pending=bool(state.get('pending')),
                     turns=state['turns'], context=state['context'],
-                    generation=state.get('generation'))
+                    generation=state.get('generation'),
+                    graph_files=self.binding.get('graph_files'),
+                    saved_prompt_bytes=state.get('saved_prompt_bytes', 0))
 
     def reset(self):
         with locked_config(self.path):
             atomic(self.path, dict(binding=self.binding, turns=0, context=0))
             return self.status()
 
-    def run(self, request_id, prompt, schema):
-        payload = json.dumps([self.model, request_id, prompt, schema],
-                             sort_keys=True, ensure_ascii=False).encode()
+    def run(self, request_id, prompt, schema, *, contracts=None):
+        def encode(text):
+            fields = [self.model, request_id, text, schema]
+            if self.graph_guard:
+                fields.append(self.graph_guard)
+            return json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()
+
+        payload = encode(prompt)
         key = sha256(payload).hexdigest()
         receipt = self.folder / f'{key}.json'
         with locked_config(self.path):
@@ -159,20 +202,32 @@ class Reviewer:
                 raise ValueError('Previous call uncertain. Inspect and reset '
                                  'the reviewer before another paid call.')
             # Conservative estimate. Actual CLI usage includes tool overhead.
-            reserve = len(payload) + 4096
-            if 20000 + reserve > self.limit:
-                raise ValueError('Request exceeds fresh session budget')
+            original_bytes = len(prompt.encode())
+            known = {}
+            reused = []
             reason = None
             if not state.get('session'):
                 reason = 'new'
             elif state['model'] != self.model:
                 reason = 'model_changed'
+            elif state.get('graph_guard') != self.graph_guard:
+                reason = 'graph_changed'
             elif state['turns'] >= self.max_turns:
                 reason = 'max_turns'
-            elif state['context'] + reserve > self.limit:
-                reason = 'context_limit'
+            else:
+                known = state.get('contracts', {})
+                compact, reused = compact_requirements(prompt, contracts, known)
+                if state['context'] + len(encode(compact)) + 4096 > self.limit:
+                    reason = 'context_limit'
+                else:
+                    prompt = compact
             if reason:
+                if 20000 + len(payload) + 4096 > self.limit:
+                    raise ValueError('Request exceeds fresh session budget')
+                known = {}
+                reused = []
                 state = dict(binding=self.binding, turns=0, context=0,
+                             graph_guard=self.graph_guard,
                              generation=uuid4().hex, model=self.model)
             generation = UUID(state['generation']).hex
             folder = self.folder / generation
@@ -201,6 +256,14 @@ class Reviewer:
             result = dict(answer=answer, usage=usage, seconds=seconds,
                           generation=generation, turn=state['turns'],
                           resumed=bool(session), rotation=reason, cached=False)
+            if contracts:
+                state['contracts'] = dict(known, **contracts)
+                size = len(prompt.encode())
+                saved = original_bytes - size
+                state['saved_prompt_bytes'] = state.get('saved_prompt_bytes', 0) + saved
+                result.update(reused_contracts=reused, prompt_bytes=size,
+                              full_prompt_bytes=original_bytes, saved_prompt_bytes=saved,
+                              graph_files=self.binding.get('graph_files'))
             atomic(receipt, result)
             del state['pending']
             atomic(self.path, state)

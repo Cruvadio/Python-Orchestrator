@@ -808,7 +808,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 write_json(folder / 'learning.json', choice)
                 return choice
 
-    def reviewer(repo, *reports, graph_scope=None):
+    def reviewer(repo, *reports, graph_scope=None, graph=None, disputed=None):
         settings = read_object(config)
         entry = configured_repositories(settings).get(repo)
         if not entry:
@@ -820,8 +820,14 @@ def create_server(config, jobs, *, allow_file_selection=False,
         root = review_root or jobs / '.reviewers'
         path = config_path(entry['path'], config.parent, repo)
         options = settings.get('reviewer', {})
+        guard = None
+        if graph is not None:
+            from orchestrator_sessions import graph_session_binding
+            graph_scope, guard = graph_session_binding(
+                graph, disputed, options.get('graph_session_scope', 'graph'),
+            )
         return Reviewer(root, repo, path,
-                        graph_scope=graph_scope,
+                        graph_scope=graph_scope, graph_guard=guard,
                         model=options.get('model', 'gpt-6.2-sol'),
                         max_turns=options.get('max_turns', 20),
                         context_limit=options.get('context_limit', 100000))
@@ -1282,15 +1288,19 @@ def create_server(config, jobs, *, allow_file_selection=False,
             requires_investigation=False, flash_only=options['flash_only'],
             batch_size=len(node['items']),
         )
+        goal = batch(node['task_type'], node['items'])
+        if node.get('repair'):
+            from orchestrator_graph_costs import HINTS
+            goal += '\nReview requirement: ' + HINTS[node['repair']]
         try:
             return submit(
-                repo, batch(node['task_type'], node['items']),
+                repo, goal,
                 ['Meet every numbered or labelled requirement.'],
                 checks=options['checks'], files=node['files'], base_ref=base,
                 baseline=True, routing=routing,
                 graph_job=dict(task_id=node['task_id'],
                                prior=[Path(p['report_path']).parent.name
-                                      for p in node.get('previous', [])],
+                                      for p in node.get('previous', [])[node.get('history_start', 0):]],
                                adaptive=options.get('allow_pro_on_repeat', False),
                                policy=options.get('review_digest'),
                                graph_id=graph['graph_id']),
@@ -1335,8 +1345,30 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 node.update(state='accepted', automatic=True,
                             digest=details['patch_sha256'])
 
+    def recheck_node(graph, node):
+        from orchestrator_graph_review import validated
+        # Replay the original patch on the new ancestor chain. Never dispatch a
+        # paid replacement from a read, a test failure or a patch conflict.
+        ids = {node['id']}
+        for parent in reversed(graph['groups']):
+            if parent['id'] in ids:
+                ids.update(parent['depends_on'])
+        groups = [dict(n, state='accepted') if n is node else n
+                  for n in graph['groups'] if n['id'] in ids]
+        candidate = dict(graph, groups=groups)
+        directory = graphs.path(graph['graph_id']).parent / ('recheck-' + node['task_id'])
+        directory.mkdir(exist_ok=True)
+        validated(config, candidate, finished)
+        checks = final_checks(config, candidate, directory)
+        statuses = {c['name']: c['status'] for c in checks}
+        if not checks or set(statuses.values()) - {'passed', 'failed'}:
+            raise ValueError('Dependency verification unavailable')
+        return dict(status='failed' if 'failed' in statuses.values() else 'passed',
+                    checks=statuses)
+
     def tick(graph_id, action=None):
-        return graphs.tick(graph_id, graph_status, launch_graph_node, action)
+        return graphs.tick(graph_id, graph_status, launch_graph_node, action,
+                           recheck=recheck_node)
 
     def checked_graph(graph_id, patch_sha256):
         from orchestrator_graph_review import validated
@@ -1368,8 +1400,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 manager = None
                 if authorized and disputed:
                     manager = reviewer(
-                        graph['repo'], *(r for _, r, _ in disputed),
-                        graph_scope=[f for n, _, _ in disputed for f in n['files']],
+                        graph['repo'], *(r for _, r, _ in rows),
+                        graph=graph, disputed=disputed,
                     )
                 contracts = {
                     n['id']: node_contract(config, graph, entry, n['files'])[1]
@@ -1378,10 +1410,38 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 result = assess(rows, entry, graph, statuses, patch_sha256, manager,
                                 contracts=contracts)
                 result['checks'] = statuses
+                if result.get('review'):
+                    from orchestrator_graph_review import verify_counterexamples
+                    verify_counterexamples(config, graph, directory, entry, result)
             write_json(directory / ('review.json' if authorized else 'preview.json'), result)
             if authorized or result['status'] != 'needs_review':
                 record(directory, graph, result, write_json)
             return result
+
+    @mcp.tool
+    def confirm_graph_counterexample(graph_id: str, patch_sha256: str, node_id: str,
+                                     case_id: str, reviewed: bool) -> dict:
+        """Confirm an independently reviewed expectation and re-run it before storing locally."""
+        from orchestrator_graph_review import parse_counterexample, case_command, register
+        if not reviewed:
+            raise ToolError('Review the expected value first')
+        with locked_config(graphs.path(graph_id)):
+            graph, _, directory = checked_graph(graph_id, patch_sha256)
+            result = read_object(directory / 'review.json')
+            item = result.get('counterexamples', {}).get(node_id, {})
+            node = next((n for n in graph['groups'] if n['id']==node_id), None)
+            if (not node or result.get('graph_id')!=graph_id or result.get('patch_sha256')!=patch_sha256
+                    or item.get('id')!=case_id or item.get('status')!='needs_confirmation'):
+                raise ToolError('No matching pending counterexample')
+            case = parse_counterexample(result['review']['answer'][node_id],node['files'])
+            if sha256(case_command(case,node['files'])[-1].encode()).hexdigest()!=case_id:
+                raise ToolError('Counterexample changed')
+            receipt = register(config,graph,directory,patch_sha256,case)
+            item.update(status='confirmed',source='manual',saved=receipt['saved'])
+            result.update(status='rework',requires_review=True)
+            write_json(directory / 'review.json',result)
+            record(directory,graph,result,write_json)
+            return receipt
 
     @mcp.tool
     def record_graph_regression(graph_id: str, patch_sha256: str, file: str,
@@ -1482,16 +1542,24 @@ def create_server(config, jobs, *, allow_file_selection=False,
 
     @mcp.tool
     def retry_graph_node(graph_id: str, node_id: str, task_id: str,
-                         authorized: bool) -> dict:
-        """Retry one paid package using the graph's original Pro permission and failure history."""
+                         authorized: bool, preserve_dependents: bool = False,
+                         reviewed_rule: Literal['exact_int','digits','cancelled','rounding',
+                                                'mutation','validation'] | None = None,
+                         reviewed_digest: str | None = None) -> dict:
+        """Retry one paid package. Opt in to retest accepted descendants without regenerating them.
+        For a manually verified defect, supply the rule and exact node patch SHA-256 together."""
         if not authorized:
             raise ToolError('Authorize a replacement package first')
+        if (reviewed_rule is None) != (reviewed_digest is None):
+            raise ToolError('Supply both the verified rule and the reviewed node digest')
         def regression_names(graph, node):
             from orchestrator_graph_review import regressions
             return ['regression:' + k[:16] for k, _, _ in
                     regressions(config, graph, node['files'])]
         return graph_digest(graphs.retry(graph_id, node_id, task_id,
-                                         graph_status, launch_graph_node, regression_names))
+                                         graph_status, launch_graph_node, regression_names,
+                                         preserve_dependents=preserve_dependents,
+                                         reviewed_rule=reviewed_rule, reviewed_digest=reviewed_digest))
 
     @mcp.tool
     def get_graph_costs(graph_ids: list[str]) -> dict:
@@ -1566,7 +1634,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         def cancel(graph):
             graph['cancelled'] = True
             for node in graph['groups']:
-                if node['state'] == 'waiting':
+                if node['state'] in ('waiting', 'recheck'):
                     node['state'] = 'cancelled'
                 elif node['state'] in ('queued', 'running'):
                     folder = open_job(jobs, node['task_id'])

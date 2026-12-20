@@ -30,6 +30,9 @@ from orchestrator_mcp import create_server
 from orchestrator_sessions import codex, save
 
 SERIES = ROOT / 'learning17'
+REPAIR = ('repair22', 'verified23', 'sessions24')
+ADAPTIVE = ('cases20', *REPAIR)
+TRACKED = ('contracts19', *ADAPTIVE)
 
 
 def replay():
@@ -88,7 +91,7 @@ def compare():
         result = read_object(folder / 'summary.json')
         clock = read_object(folder / 'clock.json')
         graph_paths.append(SERIES / 'jobs-graphs' / clock['graph_id'] / 'graph.json')
-        if result['status'] == 'incomplete' and SERIES == ROOT / 'contracts19':
+        if result['status'] == 'incomplete' and SERIES.name in TRACKED:
             if (
                 clock['key'] != control['key']
                 or clock['graph_id'] != result['graph_id']
@@ -133,7 +136,10 @@ def compare():
             != result['patch_sha256']
             or result['graph_id'] != clock['graph_id']
             or result['patch_sha256'] != review['patch_sha256']
-            or (not review['usage'] and review.get('status') != 'checks_failed')
+            or (
+                not review['usage']
+                and review.get('status') not in ('checks_failed', 'accepted')
+            )
             or (codex_credits(review['usage']) if review['usage'] else 0)
             != review['credits']
         ):
@@ -155,7 +161,7 @@ def compare():
             {
                 'number': number,
                 'nodes': nodes,
-                'verdict': review['verdict'] if review['usage'] else None,
+                'verdict': review['verdict'],
                 'checks': result['checks'],
                 'graph_seconds': clock['seconds'],
                 'review_seconds': review['seconds'],
@@ -182,7 +188,7 @@ def compare():
         if all(r['review_usage'] for r in rows)
         else None,
     }
-    if SERIES == ROOT / 'contracts19':
+    if SERIES.name in TRACKED:
         from orchestrator_graph_costs import costs
 
         totals = costs(graph_paths)
@@ -193,6 +199,55 @@ def compare():
         ):
             raise ValueError('Check incomplete billing before comparing')
         output['acceptance'] = totals
+        if SERIES.name in REPAIR:
+            for row in rows:
+                folder = SERIES / str(row['number'])
+                summary = read_object(folder / 'summary.json')
+                if 'patch_sha256' not in summary:
+                    continue
+                probe = folder / 'independent' / summary['patch_sha256'] / 'result.json'
+                row['independent_checks'] = (
+                    read_object(probe) if probe.exists() else None
+                )
+                row['rechecked'] = {
+                    n['id']: n['recheck'] for n in summary['nodes'] if 'recheck' in n
+                }
+                if (folder / 'focused.json').exists():
+                    verdict = read_object(folder / 'focused.json')
+                    if verdict['patch_sha256'] != summary['patch_sha256']:
+                        raise ValueError('Stale focused review')
+                    row['review_scope'] = {
+                        k: verdict.get(k)
+                        for k in ('local', 'reused', 'disputed', 'prompt_bytes')
+                    }
+                    turn = verdict.get('review')
+                    if turn:
+                        row['review_session'] = {
+                            k: turn.get(k)
+                            for k in (
+                                'generation',
+                                'turn',
+                                'resumed',
+                                'rotation',
+                                'cached',
+                                'reused_contracts',
+                                'full_prompt_bytes',
+                                'saved_prompt_bytes',
+                            )
+                        }
+            output['review_sessions'] = len(
+                {
+                    row['review_session']['generation']
+                    for row in rows
+                    if row.get('review_session')
+                }
+            )
+            output['accepted_and_verified'] = sum(
+                row['review_status'] == 'accepted'
+                and row.get('independent_checks')
+                == {'digits': 'passed', 'exact-int': 'passed'}
+                for row in rows
+            )
         per_task = totals['credits_per_completed']
         output['saving_per_completed_pct'] = (
             100 * (1 - per_task / control['credits']) if per_task is not None else None
@@ -254,11 +309,29 @@ def prepare(*, focused=False):
     if focused:
         from benchmarks.stage18 import install_policy
 
-        install_policy(config, settings['repositories']['orders'])
-        if SERIES == ROOT / 'contracts19':
+        seeds = None
+        if SERIES.name in ('verified23', 'sessions24'):
+            seeds = read_object(ROOT / 'stage23-replay.json')['seeds']
+            if set(seeds) != {
+                '0622221e70e559d951ad798c95271d3b63c6849abb2418b8a005940777c33369',
+                'fcb54cf48a8241b373048444cc1e11c51549e8528d27e538930563d15ba32258',
+            }:
+                raise ValueError('Unexpected verified regressions')
+        install_policy(config, settings['repositories']['orders'], seeds=seeds)
+        if SERIES.name in TRACKED:
             settings['repositories']['orders']['graph_shared_regressions'] = [
                 '62e5afc606c418b66d752e21bda114811fb95cef1c2d76762081985443088e3a'
             ]
+        if SERIES.name in ADAPTIVE:
+            from orchestrator_cases import table
+
+            entry = settings['repositories']['orders']
+            rows = table(repo, 'HEAD', entry, list(FILES), ['orders'])
+            if len(rows) != 37:
+                raise ValueError('Unexpected synthetic examples')
+            entry['graph_shared_cases'] = [row['id'] for row in rows]
+            settings['automation']['escalate'] = True
+            settings['additional_models'] = ['proxyapi/deepseek/deepseek-v4-pro-0813']
     if not config.exists():
         save(config, settings)
     if read_object(config) != settings:
@@ -280,6 +353,75 @@ def reports(result):
         if sha256(patch).hexdigest() != row['patch_sha256']:
             raise ValueError('Changed node')
         yield node, row, patch
+
+
+def audit(folder, data):
+    """Run the verified combined patch against a clean synthetic repository."""
+    from orchestrator import git, run_checks, run_environment
+
+    checks = {
+        'full': [*CHECK, '--all'],
+        'extra': [
+            'python',
+            '-c',
+            """from amounts import cents
+from report import summarize
+from duplicates import latest
+base=dict(id='a',rev=1,amount='2',currency='usd')
+assert summarize([base])=={'USD':200}
+assert summarize([dict(base, cancelled=True,amount='bad')])=={}
+assert summarize([dict(base,cancelled='no')])=={'USD':200}
+assert summarize([base,dict(base,rev=2,cancelled=True,amount='bad')])=={}
+assert summarize([base,dict(base,id='b',amount='-2')])=={'USD':0}
+assert cents('-'+'9'*4501+'.005')==-(10**4501-1)*100-1
+assert latest(iter([base,dict(base,id=' a ',rev=1,amount='3')]))[0]['amount']=='3'
+print('7 audit cases passed')""",
+        ],
+    }
+    with TemporaryDirectory() as d:
+        repo = Path(d) / 'repo'
+        fixture(repo)
+        env = run_environment()
+        git(repo, 'apply', '-', data=data, env=env)
+        docker = DockerIsolation({'backend': 'docker'}, run_process)
+        docker.verify_image()
+        results = run_checks(
+            checks, repo, folder, 'audit', 90, env, lambda: False, docker
+        )
+        save(folder / 'audit.json', results)
+        if SERIES.name in REPAIR:
+            import json
+
+            exact = """from duplicates import latest
+class Revision(int): pass
+try:
+    latest([dict(id='x',rev=Revision(1))])
+except ValueError:
+    pass
+else:
+    raise AssertionError('int subclass accepted')
+"""
+            digits = "from amounts import cents; assert cents('9'*641)==(10**641-1)*100; assert cents('1'+'0'*4500)==10**4502"
+            out = folder / 'independent' / sha256(data).hexdigest()
+            out.mkdir(parents=True, exist_ok=True)
+            extra = run_checks(
+                {
+                    'exact-int': ['python', '-c', exact],
+                    'digits': ['python', '-X', 'int_max_str_digits=640', '-c', digits],
+                },
+                repo,
+                out,
+                'probe',
+                90,
+                env,
+                lambda: False,
+                docker,
+            )
+            save(out / 'result.json', {row['name']: row['status'] for row in extra})
+            print(json.dumps(extra))
+        print(results)
+        if any(item['status'] != 'passed' for item in results):
+            raise ValueError('Independent audit failed')
 
 
 async def run(action, number, decisions, *, focused=False):
@@ -329,7 +471,14 @@ async def run(action, number, decisions, *, focused=False):
             (folder / 'submitted').touch(exist_ok=False)
             save(folder / 'preview.json', preview)
             start = monotonic()
-            graph = await call('start_task_graph', **args, authorized=True)
+            adaptive = SERIES.name in ADAPTIVE
+            graph = await call(
+                'start_task_graph',
+                **args,
+                authorized=True,
+                flash_only=not adaptive,
+                allow_pro_on_repeat=adaptive,
+            )
             clock = {'graph_id': graph['graph_id'], 'seconds': 0, 'key': receipt['key']}
             save(folder / 'clock.json', clock)
         else:
@@ -350,11 +499,42 @@ async def run(action, number, decisions, *, focused=False):
                         patch_sha256=row['patch_sha256'],
                     )
         if action == 'retry':
-            if SERIES != ROOT / 'contracts19' or len(decisions) != 1:
+            if SERIES.name not in TRACKED or len(decisions) != 1:
                 raise ValueError('Specify the failed task ID for the contracts series')
             (node,) = [n for n in result['nodes'] if n.get('task_id') == decisions[0]]
-            if node['state'] != 'failed' or node.get('previous_tasks'):
+            if node.get('previous_tasks'):
                 raise ValueError('Not an eligible first failure')
+            if SERIES.name in REPAIR and node['state'] == 'ready_for_review':
+                if 'digit_limit' not in node.get('quality', {}).get('rules', []):
+                    raise ValueError('Expected a reviewed conversion limit defect')
+                await call(
+                    'decide_graph_node',
+                    graph_id=clock['graph_id'],
+                    node_id=node['id'],
+                    decision='rejected',
+                    patch_sha256=node['patch_sha256'],
+                )
+            elif node['state'] != 'failed' and not (
+                SERIES.name in REPAIR and node['state'] == 'accepted'
+            ):
+                raise ValueError('Not a failed package')
+            findings = {}
+            if node['state'] == 'accepted' and node['id'] == 'group-2':
+                probe = folder / 'independent' / result['patch_sha256']
+                if (
+                    read_object(probe / 'result.json')['exact-int'] == 'failed'
+                    and 'AssertionError: int subclass accepted'
+                    in (probe / 'check-probe-1.log').read_text()
+                ):
+                    report = next(
+                        row
+                        for n, row, _ in reports(result)
+                        if n['task_id'] == decisions[0]
+                    )
+                    findings = {
+                        'reviewed_rule': 'exact_int',
+                        'reviewed_digest': report['patch_sha256'],
+                    }
             (folder / 'retry-submitted').touch(exist_ok=False)
             save(folder / 'before-retry.json', result)
             await call(
@@ -363,6 +543,8 @@ async def run(action, number, decisions, *, focused=False):
                 node_id=node['id'],
                 task_id=node['task_id'],
                 authorized=True,
+                preserve_dependents=SERIES.name in REPAIR,
+                **findings,
             )
         if action in ('flash', 'release', 'retry'):
             result = await call(
@@ -401,7 +583,7 @@ async def run(action, number, decisions, *, focused=False):
             return
         if (
             action == 'confirm'
-            and SERIES == ROOT / 'contracts19'
+            and SERIES.name in TRACKED
             and result['status'] == 'incomplete'
             and 'reviewed-parents' in decisions
         ):
@@ -431,6 +613,9 @@ async def run(action, number, decisions, *, focused=False):
         rows = list(reports(result))
         if len(rows) != 3 or any(p.strip() not in data for _, _, p in rows):
             raise ValueError('Unexpected combined patch')
+        if action == 'audit':
+            audit(folder, data)
+            return
         if action == 'review':
             (folder / 'review-submitted').touch(exist_ok=False)
             if focused:
@@ -503,10 +688,15 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--focused', action='store_true')
     mode.add_argument('--contracts', action='store_true')
+    mode.add_argument('--cases', action='store_true')
+    mode.add_argument('--repair', action='store_true')
+    mode.add_argument('--verified', action='store_true')
+    mode.add_argument('--sessions', action='store_true')
     parser.add_argument(
         'action',
         choices=[
             'preview',
+            'audit',
             'flash',
             'retry',
             'release',
@@ -519,10 +709,29 @@ if __name__ == '__main__':
     parser.add_argument('number', type=int, choices=[1, 2, 3], nargs='?')
     parser.add_argument('decisions', nargs='*')
     opts = parser.parse_args()
-    if opts.focused or opts.contracts:
+    if (
+        opts.focused
+        or opts.contracts
+        or opts.cases
+        or opts.repair
+        or opts.verified
+        or opts.sessions
+    ):
         if opts.action == 'replay':
             parser.error('Use python -m benchmarks.stage18 to replay')
-        SERIES = ROOT / ('contracts19' if opts.contracts else 'focused18')
+        SERIES = ROOT / (
+            'sessions24'
+            if opts.sessions
+            else 'verified23'
+            if opts.verified
+            else 'repair22'
+            if opts.repair
+            else 'cases20'
+            if opts.cases
+            else 'contracts19'
+            if opts.contracts
+            else 'focused18'
+        )
     if opts.action == 'replay':
         replay()
     elif opts.action == 'compare':
@@ -535,6 +744,11 @@ if __name__ == '__main__':
                 opts.action,
                 opts.number,
                 opts.decisions,
-                focused=opts.focused or opts.contracts,
+                focused=opts.focused
+                or opts.contracts
+                or opts.cases
+                or opts.repair
+                or opts.verified
+                or opts.sessions,
             )
         )

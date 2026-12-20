@@ -55,6 +55,10 @@ def graph_digest(graph):
     for group in graph['groups']:
         state = group['state']
         node = dict(id=group['id'], state=state)
+        if group.get('recheck'):
+            node['recheck'] = group['recheck']
+        if group.get('repair'):
+            node['repair'] = group['repair']
         if group.get('previous'):
             node['previous_tasks'] = [r['task_id'] for r in group['previous']]
             for prior in group['previous']:
@@ -118,6 +122,12 @@ def review_digest(entry):
     mapping = entry.get('graph_review_checks', {})
     if not isinstance(mapping, dict):
         raise ValueError('Expected graph_review_checks mapping')
+    verified = entry.get('graph_verified_cases', [])
+    if not isinstance(verified, list) or not all(
+        isinstance(k, str) and len(k) == 64 and all(c in '0123456789abcdef' for c in k)
+        for k in verified
+    ):
+        raise ValueError('Expected full verified case SHA-256 identifiers')
     cases = entry.get('graph_shared_cases', [])
     sources = entry.get('graph_test_files', {})
     if not isinstance(cases, list) or not all(
@@ -130,12 +140,14 @@ def review_digest(entry):
         for v in sources.values()
     ):
         raise ValueError('Expected graph_test_files mapping to lists of paths')
-    if mapping or shared or cases or sources:
+    if mapping or shared or cases or sources or verified:
         policy = [mapping, entry.get('graph_auto_files', [])]
         if shared:
             policy.append(sorted(shared))
         if cases or sources:
             policy.append(dict(cases=sorted(cases), sources=sources))
+        if verified:
+            policy.append(dict(verified=sorted(verified)))
         return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
@@ -222,7 +234,8 @@ class Graphs:
                     state = 'failed'
             node['state'] = state
 
-    def retry(self, graph_id, node_id, task_id, status, launch, regression_names=None):
+    def retry(self, graph_id, node_id, task_id, status, launch, regression_names=None,
+              *, preserve_dependents=False, reviewed_rule=None, reviewed_digest=None):
         """Only explicit retries may replace a finished worker."""
         def requeue(graph):
             nodes = {n['id']: n for n in graph['groups']}
@@ -236,7 +249,15 @@ class Graphs:
             report = read_object(Path(node['report_path']))
             if report.get('cost_incomplete') or report.get('cost_rub') is None:
                 raise ValueError('Resolve unknown cost before retrying')
-            if node['state'] == 'accepted':
+            if reviewed_rule is not None:
+                from orchestrator_graph_costs import HINTS
+                if (node['state'] != 'accepted' or reviewed_rule not in HINTS
+                        or not reviewed_digest or reviewed_digest != node.get('digest')
+                        or report.get('patch_sha256') != reviewed_digest):
+                    raise ValueError('Review the exact accepted package before reporting a defect')
+                archive(Path(node['report_path']).parent, report)
+                node['repair'] = reviewed_rule
+            elif node['state'] == 'accepted':
                 receipt = read_object(self.path(graph_id).parent/'decision.json')
                 if receipt['tasks'] != [n.get('task_id') for n in nodes.values()]:
                     raise ValueError('Stale graph decision')
@@ -248,11 +269,21 @@ class Graphs:
                 owned.update('extended:'+f for f in node['files'])
                 if not failures & owned and node_id not in receipt['rejected']:
                     raise ValueError('No failure for this package')
+                node['repair'] = receipt.get('repairs', {}).get(node_id, 'contract')
             elif node['state'] not in ('failed', 'rejected'):
                 raise ValueError('No failed package')
+            elif node['state'] == 'rejected':
+                issues = (report.get('quality') or {}).get('issues', [])
+                node['repair'] = ('digits' if any(i.get('rule') == 'digit_limit' for i in issues)
+                                  else 'contract')
             affected = {node_id}
             for child in graph['groups']:
                 if affected.intersection(child['depends_on']):
+                    if (preserve_dependents and child['state'] in ('accepted', 'recheck')
+                            and child.get('task_id') and child.get('report_path') and child.get('digest')):
+                        child.update(state='recheck', recheck={'status': 'pending'})
+                        affected.add(child['id'])
+                        continue
                     if child['state'] != 'blocked' or child.get('task_id'):
                         raise ValueError('Dependent work already exists')
                     affected.add(child['id'])
@@ -262,10 +293,15 @@ class Graphs:
             })
             node.pop('digest', None)
             node.pop('automatic', None)
+            verification = node.pop('recheck', None)
+            if verification:
+                node['history_start'] = len(node['previous'])
+                if verification['status'] == 'failed' and not reviewed_rule:
+                    node['repair'] = 'integration'
             node.update(state='waiting', reason=None)
         return self.tick(graph_id, status, launch, requeue)
 
-    def tick(self, graph_id, status, launch, action=None):
+    def tick(self, graph_id, status, launch, action=None, *, recheck=None):
         path = self.path(graph_id)
         if not path.is_file():
             raise ValueError('Unknown graph')
@@ -282,6 +318,15 @@ class Graphs:
                 node['state'] in ACTIVE for node in nodes.values()
             )
             for node in nodes.values():
+                if node['state'] == 'recheck' and recheck:
+                    if all(nodes[p]['state'] == 'accepted' for p in node['depends_on']):
+                        node['recheck'] = recheck(graph, node)
+                        if node['recheck']['status'] == 'passed':
+                            node.update(state='accepted', reason=None)
+                        elif node['recheck']['status'] == 'failed':
+                            node.update(state='failed', reason='Dependency checks failed')
+                        self.write(path, graph)
+                    continue
                 if node['state'] != 'waiting':
                     continue
                 parents = [nodes.get(key) for key in node['depends_on']]

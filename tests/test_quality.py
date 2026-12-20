@@ -99,7 +99,7 @@ class QualityTest(unittest.TestCase):
             return 'passed', 0
 
         def check(command, tree, log, *args, **kwargs):
-            if command[:3] == ['python', '-I', '-c']:
+            if command[:5] == ['python', '-I', '-X', 'int_max_str_digits=640', '-c']:
                 if missing:
                     return 'passed', 0
                 if 'fixed' not in log.name:

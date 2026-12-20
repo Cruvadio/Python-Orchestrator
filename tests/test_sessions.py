@@ -1,10 +1,11 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from orchestrator_sessions import Reviewer, save
+from orchestrator_sessions import Reviewer, graph_session_binding, save
 
 
 class ReviewerTest(unittest.TestCase):
@@ -81,3 +82,48 @@ class ReviewerTest(unittest.TestCase):
         self.assertFalse(self.calls)
         self.manager().reset()
         self.assertFalse(self.ask(self.manager(), 'one')['resumed'])
+
+    def test_graph_scope_survives_dispute_changes_but_not_policy_changes(self):
+        groups = [
+            dict(id='a', files=['a.py'], depends_on=[]),
+            dict(id='b', files=['b.py'], depends_on=['a']),
+        ]
+        graph = dict(groups=groups, base_ref='head1', options={'digest':'checks1'})
+
+        def scoped(nodes, mode='graph'):
+            disputed = [(node, {}, None) for node in nodes]
+            files, guard = graph_session_binding(graph, disputed, mode)
+            return self.manager(graph_scope=files, graph_guard=guard)
+
+        first = self.ask(scoped(groups[:1]), 'first')
+        second = self.ask(scoped(groups), 'second')
+        third = self.ask(scoped(groups[:1]), 'third')
+        self.assertEqual([first['generation'],second['generation']], [third['generation']]*2)
+        self.assertFalse(scoped(groups[:1], 'disputed').status()['active'])
+        graph['options']['digest']='checks2'
+        self.assertEqual(self.ask(scoped(groups),'fourth')['rotation'],'graph_changed')
+        graph['base_ref']='head2'
+        self.assertFalse(self.ask(scoped(groups),'fifth')['resumed'])
+        groups[1]['files']=['c.py']
+        self.assertFalse(self.ask(scoped(groups),'sixth')['resumed'])
+        with self.assertRaises(ValueError):
+            scoped(groups,'repository')
+
+    def test_compact_before_rotation_and_restore_on_new_session(self):
+        def request(key, signature, **options):
+            manager=self.manager(graph_scope=['a.py'],context_limit=26500,**options)
+            prompt='Review\n'+json.dumps({'test_a':{'requirements':['x'*1800],'diff':'a'}})
+            return manager.run(key,prompt,{'test_a':'string'},contracts={'test_a':signature})
+
+        first=request('1','a')
+        second=request('2','a')
+        self.assertTrue(second['resumed'])
+        self.assertGreater(second['saved_prompt_bytes'],1600)
+        self.assertEqual(second['full_prompt_bytes'],first['prompt_bytes'])
+        changed=request('3','b')
+        self.assertEqual(changed['rotation'],'context_limit')
+        self.assertEqual(changed['reused_contracts'],[])
+        self.assertEqual(changed['prompt_bytes'],first['prompt_bytes'])
+        fresh=request('4','b',max_turns=1)
+        self.assertEqual(fresh['rotation'],'max_turns')
+        self.assertEqual(fresh['saved_prompt_bytes'],0)

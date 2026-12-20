@@ -26,7 +26,7 @@ def archived(series, number, name):
     return b'diff --git ' + part
 
 
-async def replay(root, exhaust, *, adaptive=False):
+async def replay(root, exhaust, *, adaptive=False, repair=False):
     repo = root / 'repo'
     fixture(repo)
     config = root / 'config.json'
@@ -51,7 +51,10 @@ async def replay(root, exhaust, *, adaptive=False):
             ],
         }
     )
-    if adaptive:
+    if repair:
+        del entry['graph_review_checks']['amounts.py']
+        del entry['graph_review_checks']['report.py']
+    if adaptive or repair:
         from orchestrator_cases import extract
 
         pro = 'proxyapi/deepseek/deepseek-v4-pro-0813'
@@ -91,7 +94,13 @@ async def replay(root, exhaust, *, adaptive=False):
                 raise ValueError('Missing unittest feedback')
         if retry and not adaptive and 'A regression returned' not in prompt:
             raise ValueError('Missing targeted feedback')
-        if name == 'report.py' and calls.count(name) > (2 if exhaust else 1):
+        if repair:
+            if calls.count(name) > 1 and (
+                '640 digits' not in prompt or 'DO_NOT_FORWARD' in prompt
+            ):
+                raise ValueError('Unsafe or missing repair instruction')
+            data = archived('cases20', 1 if calls.count(name) > 1 else 2, name)
+        elif name == 'report.py' and calls.count(name) > (2 if exhaust else 1):
             data = archived('learning17', 1, name)
         elif adaptive and name == 'report.py':
             series = ROOT / 'contracts19'
@@ -111,13 +120,53 @@ async def replay(root, exhaust, *, adaptive=False):
         return 'passed', 0
 
     jobs = root / 'jobs'
+    turns = []
+
+    def offline_review(folder, stage, prompt, schema, model, **kwargs):
+        from uuid import uuid4
+
+        if not repair:
+            raise AssertionError('No paid review')
+        session = kwargs.get('session') or str(uuid4())
+        save(folder / 'review-thread.json', {'id': session, 'model': model})
+        turns.append(list(schema))
+        answers = {k: 'PASS' for k in schema}
+        if len(turns) == 1:
+            answers['group-1'] = (
+                'DO_NOT_FORWARD '
+                + read_object(ROOT / 'cases20' / '2' / 'focused.json')['review'][
+                    'answer'
+                ]['group-1']
+            )
+        return (
+            answers,
+            {'input_tokens': 1000 * len(turns), 'output_tokens': 10 * len(turns)},
+            0,
+        )
+
+    from orchestrator_isolation import DockerIsolation
+
+    run_check = DockerIsolation.run_check
+
+    def historical_check(self, command, *args, **kwargs):
+        # Reproduce the original pre-review environment of the stage 20 fixture.
+        # The new 640-digit probe would block it before the simulated CLI turn.
+        if repair and command[:5] == [
+            'python',
+            '-I',
+            '-X',
+            'int_max_str_digits=640',
+            '-c',
+        ]:
+            command = ['python', '-I', '-c', *command[5:]]
+        return run_check(self, command, *args, **kwargs)
+
     with (
+        patch('orchestrator.DockerIsolation.run_check', historical_check),
         patch('orchestrator_mcp.start_worker', launch),
         patch('orchestrator.model_environment', return_value={}),
         patch('orchestrator.DockerIsolation.run_worker', worker),
-        patch(
-            'orchestrator_sessions.codex', side_effect=AssertionError('No paid review')
-        ),
+        patch('orchestrator_sessions.codex', side_effect=offline_review),
     ):
         async with Client(create_server(config, jobs)) as client:
 
@@ -136,7 +185,7 @@ async def replay(root, exhaust, *, adaptive=False):
                     raise ValueError(preview['total'])
             result = await call(
                 'execute_task_graph',
-                allow_pro_on_repeat=adaptive,
+                allow_pro_on_repeat=adaptive or repair,
                 repo='orders',
                 goal=GOAL,
                 files=list(FILES),
@@ -148,6 +197,46 @@ async def replay(root, exhaust, *, adaptive=False):
                 wait_seconds=60,
             )
             gid = result['graph_id']
+            if repair:
+
+                async def review_graph(summary):
+                    return await call(
+                        'review_task_graph',
+                        graph_id=gid,
+                        authorized=True,
+                        patch_sha256=summary['patch_sha256'],
+                    )
+
+                first = await review_graph(result)
+                if first['status'] != 'rework' or first['local'] != ['group-2']:
+                    raise ValueError(first)
+                await call(
+                    'retry_graph_node',
+                    graph_id=gid,
+                    node_id='group-1',
+                    task_id=result['nodes'][0]['task_id'],
+                    authorized=True,
+                    preserve_dependents=True,
+                )
+                fixed = await call(
+                    'resume_task_graph', graph_id=gid, auto_accept=True, wait_seconds=60
+                )
+                last = await review_graph(fixed)
+                if (
+                    last['status'] != 'accepted'
+                    or last['reused'] != ['group-3']
+                    or last['review']['reused_contracts'] != ['group-1']
+                    or turns != [['group-1', 'group-3'], ['group-1']]
+                    or calls != list(FILES) + ['amounts.py']
+                    or fixed['nodes'][2]['recheck']['status'] != 'passed'
+                ):
+                    raise ValueError((last, turns, calls, fixed))
+                verify_fixture(repo)
+                return {
+                    'calls': calls,
+                    'turns': turns,
+                    'rechecked': fixed['nodes'][2]['recheck'],
+                }
             group = result['nodes'][-1]
             if group['attempts'] != 2:
                 raise ValueError(result)
@@ -225,8 +314,17 @@ async def main():
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--adaptive', action='store_true')
-    if parser.parse_args().adaptive:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--adaptive', action='store_true')
+    mode.add_argument('--repair', action='store_true')
+    args = parser.parse_args()
+    if args.repair:
+        with TemporaryDirectory() as temp:
+            result = await replay(Path(temp).resolve(), False, repair=True)
+            save(ROOT / 'stage22-replay.json', {'offline': True, **result})
+            print(result)
+        return
+    if args.adaptive:
         await adaptive_replay()
         return
     results = []
