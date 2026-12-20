@@ -55,6 +55,12 @@ def graph_digest(graph):
     for group in graph['groups']:
         state = group['state']
         node = dict(id=group['id'], state=state)
+        if group.get('previous'):
+            node['previous_tasks'] = [r['task_id'] for r in group['previous']]
+            for prior in group['previous']:
+                saved = read_object(Path(prior['report_path']))
+                cost += saved.get('cost_rub') or 0
+                unknown |= bool(saved.get('cost_incomplete') or saved.get('cost_rub') is None)
         if group.get('task_id'):
             node['task_id'] = group['task_id']
         if group.get('report_path'):
@@ -67,6 +73,9 @@ def graph_digest(graph):
             last = attempts[-1] if attempts else report.get('baseline') or {}
             node['checks'] = {c['name']: c['status']
                               for c in last.get('checks', [])}
+            if last.get('regressions'):
+                node['regressions'] = {c['name']: c['status']
+                                       for c in last['regressions']}
             node['changes'] = report.get('diff_stat', '')[:400]
             if state == 'ready_for_review':
                 node['patch_sha256'] = report.get('patch_sha256')
@@ -97,11 +106,19 @@ def graph_digest(graph):
 
 
 def review_digest(entry):
+    shared = entry.get('graph_shared_regressions', [])
+    if not isinstance(shared, list) or not all(
+        isinstance(k, str) and len(k) == 64 and all(c in '0123456789abcdef' for c in k)
+        for k in shared
+    ):
+        raise ValueError('Expected full regression SHA-256 identifiers')
     mapping = entry.get('graph_review_checks', {})
     if not isinstance(mapping, dict):
         raise ValueError('Expected graph_review_checks mapping')
-    if mapping:
+    if mapping or shared:
         policy = [mapping, entry.get('graph_auto_files', [])]
+        if shared:
+            policy.append(sorted(shared))
         return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
@@ -187,6 +204,48 @@ class Graphs:
                     node['reason'] = state
                     state = 'failed'
             node['state'] = state
+
+    def retry(self, graph_id, node_id, task_id, status, launch, regression_names=None):
+        """Only explicit retries may replace a finished worker."""
+        def requeue(graph):
+            nodes = {n['id']: n for n in graph['groups']}
+            node = nodes.get(node_id)
+            if (graph['cancelled'] or not node or node.get('task_id') != task_id
+                    or not node.get('report_path') or not graph['options']['flash_only']
+                    or any(n['state'] in ACTIVE or n['state']=='waiting' for n in nodes.values())
+                    or any(nodes[p]['state']!='accepted' for p in node['depends_on'])):
+                raise ValueError('Stale or nonterminal graph retry')
+            report = read_object(Path(node['report_path']))
+            if report.get('cost_incomplete') or report.get('cost_rub') is None:
+                raise ValueError('Resolve unknown cost before retrying')
+            if node['state'] == 'accepted':
+                receipt = read_object(self.path(graph_id).parent/'decision.json')
+                if receipt['tasks'] != [n.get('task_id') for n in nodes.values()]:
+                    raise ValueError('Stale graph decision')
+                failures = {name for name, value in receipt['checks'].items()
+                            if value == 'failed'}
+                owned = set(report.get('regression_ids', []))
+                if regression_names:
+                    owned.update(regression_names(graph, node))
+                owned.update('extended:'+f for f in node['files'])
+                if not failures & owned and node_id not in receipt['rejected']:
+                    raise ValueError('No failure for this package')
+            elif node['state'] not in ('failed', 'rejected'):
+                raise ValueError('No failed package')
+            affected = {node_id}
+            for child in graph['groups']:
+                if affected.intersection(child['depends_on']):
+                    if child['state'] != 'blocked' or child.get('task_id'):
+                        raise ValueError('Dependent work already exists')
+                    affected.add(child['id'])
+                    child.update(state='waiting', reason=None)
+            node.setdefault('previous', []).append({
+                key: node.pop(key) for key in ('task_id','report_path')
+            })
+            node.pop('digest', None)
+            node.pop('automatic', None)
+            node.update(state='waiting', reason=None)
+        return self.tick(graph_id, status, launch, requeue)
 
     def tick(self, graph_id, status, launch, action=None):
         path = self.path(graph_id)

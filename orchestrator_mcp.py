@@ -54,6 +54,7 @@ from orchestrator_router import (
 )
 from orchestrator_plan import decompose
 from orchestrator_graph import Graphs, integrate, graph_digest, final_checks, review_digest
+from orchestrator_graph_costs import costs, record
 from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_sessions import Reviewer
 from orchestrator_audit import batch_audit, verified_dir, verify
@@ -685,6 +686,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'route': decision,
             'review_scope': review_scope,
             'graph_id': graph_job['graph_id'] if graph_job else None,
+            'graph_policy': graph_job.get('policy') if graph_job else None,
         })
         write_json(folder / 'repository.json', {
             'path': repository['path'],
@@ -1263,6 +1265,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 checks=options['checks'], files=node['files'], base_ref=base,
                 baseline=True, routing=routing,
                 graph_job=dict(task_id=node['task_id'],
+                               policy=options.get('review_digest'),
                                graph_id=graph['graph_id']),
             )
         except ToolError as error:
@@ -1320,7 +1323,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                           authorized: bool = False) -> dict:
         """Recheck a finished graph. Only authorized=true permits a paid
         persistent Codex review of disputed groups. Never applies changes."""
-        from orchestrator_graph_review import assess, partition
+        from orchestrator_graph_review import assess, partition, node_contract
         with locked_config(graphs.path(graph_id)):
             graph, rows, directory = checked_graph(graph_id, patch_sha256)
             entry = configured_repositories(read_object(config))[graph['repo']]
@@ -1337,9 +1340,16 @@ def create_server(config, jobs, *, allow_file_selection=False,
                         graph['repo'], *(r for _, r, _ in disputed),
                         graph_scope=[f for n, _, _ in disputed for f in n['files']],
                     )
-                result = assess(rows, entry, graph, statuses, patch_sha256, manager)
+                contracts = {
+                    n['id']: node_contract(config, graph, entry, n['files'])[1]
+                    for n, _, _ in disputed
+                } if manager else None
+                result = assess(rows, entry, graph, statuses, patch_sha256, manager,
+                                contracts=contracts)
                 result['checks'] = statuses
             write_json(directory / ('review.json' if authorized else 'preview.json'), result)
+            if authorized or result['status'] != 'needs_review':
+                record(directory, graph, result, write_json)
             return result
 
     @mcp.tool
@@ -1431,7 +1441,29 @@ def create_server(config, jobs, *, allow_file_selection=False,
             except (ValueError, KeyError, OSError, subprocess.SubprocessError):
                 result['status'] = 'verification_failed'
             write_json(directory / 'summary.json', result)
+            if result['status'] != 'ready_for_review':
+                record(directory, graph, result, write_json)
         return result
+
+    @mcp.tool
+    def retry_graph_node(graph_id: str, node_id: str, task_id: str,
+                         authorized: bool) -> dict:
+        """Start one paid Flash replacement for a failed package. Resume by graph ID."""
+        if not authorized:
+            raise ToolError('Authorize a new Flash package first')
+        def regression_names(graph, node):
+            from orchestrator_graph_review import regressions
+            return ['regression:' + k[:16] for k, _, _ in
+                    regressions(config, graph, node['files'])]
+        return graph_digest(graphs.retry(graph_id, node_id, task_id,
+                                         graph_status, launch_graph_node, regression_names))
+
+    @mcp.tool
+    def get_graph_costs(graph_ids: list[str]) -> dict:
+        """Include failed attempts and distinct CLI reviews per accepted graph."""
+        if not 1 <= len(graph_ids) <= 100 or len(set(graph_ids)) != len(graph_ids):
+            raise ToolError('Select 1–100 distinct graphs')
+        return costs([graphs.path(key) for key in graph_ids])
 
     @mcp.tool
     async def execute_task_graph(

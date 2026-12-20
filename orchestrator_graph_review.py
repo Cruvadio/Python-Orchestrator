@@ -64,6 +64,48 @@ def selected(graph):
     return {f for node in graph['groups'] for f in node['files']}
 
 
+def regressions(config, graph, files):
+    path = registry(config, graph)
+    for key, row in (read_object(path) if path.exists() else {}).items():
+        if row['case']['file'] in files:
+            cmd = case_command(row['case'], files)
+            if sha256(cmd[-1].encode()).hexdigest() != key:
+                raise ValueError('Changed regression')
+            yield key, row['case'], cmd
+
+
+def boundaries(entry, files):
+    from orchestrator_quality import validate
+
+    constraints = []
+    for file in sorted(files):
+        profile = entry.get('boundary_checks', {}).get(file)
+        if profile is not None:
+            validate(profile)
+            digits = profile.get('digits', 4501)
+            constraints.append(
+                f'{file} {profile["function"]} ({profile["kind"]}): support whole '
+                f'parts through {digits} digits. Longer inputs are outside this contract.'
+            )
+    return constraints
+
+
+def node_contract(config, graph, entry, files):
+    commands, examples = {}, {}
+    allowed = entry.get('graph_shared_regressions', [])
+    for key, case, cmd in regressions(config, graph, files):
+        label = 'regression:' + key[:16]
+        if label in commands:
+            raise ValueError('Regression ID collision')
+        commands[label] = cmd
+        if key in allowed:
+            examples[label] = case
+    contract = {'limits': boundaries(entry, files), 'examples': examples}
+    if len(json.dumps(contract)) > 12000:
+        raise ValueError('Graph requirements too large to send without truncation')
+    return commands, contract
+
+
 def extra_checks(config, graph, entry):
     files = selected(graph)
     checks = {}
@@ -74,13 +116,8 @@ def extra_checks(config, graph, entry):
             if command in entry['container_checks'].values():
                 raise ValueError('Extended checks must differ from ordinary checks')
             checks['extended:' + name] = command
-    path = registry(config, graph)
-    for key, row in (read_object(path) if path.exists() else {}).items():
-        if row['case']['file'] in files:
-            cmd = case_command(row['case'], files)
-            if sha256(cmd[-1].encode()).hexdigest() != key:
-                raise ValueError('Changed regression')
-            checks['regression:' + key[:16]] = cmd
+    for key, _, cmd in regressions(config, graph, files):
+        checks['regression:' + key[:16]] = cmd
     return checks
 
 
@@ -173,13 +210,18 @@ def partition(rows, entry, graph, checks):
     return approved, disputed
 
 
-def request(disputed):
+def request(disputed, entry=None, contracts=None):
     packets = {}
     for node, report, folder in disputed:
         # Keep each disputed unit intact. Never truncate and approve unseen code.
         diff = archive(folder, report).decode('utf8')
         goals = [item['goal'] for item in node['items']]
-        if SECRET.search(diff) or any(SECRET.search(g) for g in goals):
+        goals.extend(report.get('acceptance', []))
+        contract = (contracts or {}).get(node['id'], {})
+        goals.extend(boundaries(entry or {}, node['files']))
+        if contract.get('examples'):
+            goals.append({'required_examples': contract['examples']})
+        if SECRET.search(diff) or SECRET.search(json.dumps(goals, ensure_ascii=False)):
             raise ValueError('Sensitive review data')
         issues = (report.get('quality') or {}).get('issues', [])
         packets[node['id']] = {
@@ -199,7 +241,7 @@ def request(disputed):
     return prompt, {key: 'string' for key in packets}
 
 
-def assess(rows, entry, graph, checks, digest, manager=None):
+def assess(rows, entry, graph, checks, digest, manager=None, *, contracts=None):
     approved, disputed = partition(rows, entry, graph, checks)
     result = {
         'graph_id': graph['graph_id'],
@@ -211,7 +253,7 @@ def assess(rows, entry, graph, checks, digest, manager=None):
     }
     if not disputed or manager is None:
         return result
-    prompt, schema = request(disputed)
+    prompt, schema = request(disputed, entry, contracts)
     turn = manager.run('graph:' + graph['graph_id'] + ':' + digest, prompt, schema)
     if set(turn['answer']) != set(schema):
         raise ValueError('Incomplete verdict')
