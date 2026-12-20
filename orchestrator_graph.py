@@ -69,6 +69,9 @@ def graph_digest(graph):
                 from orchestrator_quality import brief
                 node['quality'] = brief(report['quality'])
             attempts = report.get('attempts', [])
+            for key in ('escalation', 'prior_failures', 'test_cases'):
+                if key in report:
+                    node[key] = report[key]
             node['attempts'] = len(attempts)
             last = attempts[-1] if attempts else report.get('baseline') or {}
             node['checks'] = {c['name']: c['status']
@@ -115,10 +118,24 @@ def review_digest(entry):
     mapping = entry.get('graph_review_checks', {})
     if not isinstance(mapping, dict):
         raise ValueError('Expected graph_review_checks mapping')
-    if mapping or shared:
+    cases = entry.get('graph_shared_cases', [])
+    sources = entry.get('graph_test_files', {})
+    if not isinstance(cases, list) or not all(
+        isinstance(k, str) and len(k) == 64 and all(c in '0123456789abcdef' for c in k)
+        for k in cases
+    ):
+        raise ValueError('Expected full case SHA-256 identifiers')
+    if not isinstance(sources, dict) or any(
+        not isinstance(v, list) or not all(isinstance(p, str) for p in v)
+        for v in sources.values()
+    ):
+        raise ValueError('Expected graph_test_files mapping to lists of paths')
+    if mapping or shared or cases or sources:
         policy = [mapping, entry.get('graph_auto_files', [])]
         if shared:
             policy.append(sorted(shared))
+        if cases or sources:
+            policy.append(dict(cases=sorted(cases), sources=sources))
         return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
@@ -211,7 +228,8 @@ class Graphs:
             nodes = {n['id']: n for n in graph['groups']}
             node = nodes.get(node_id)
             if (graph['cancelled'] or not node or node.get('task_id') != task_id
-                    or not node.get('report_path') or not graph['options']['flash_only']
+                    or not node.get('report_path')
+                    or not (graph['options']['flash_only'] or graph['options'].get('allow_pro_on_repeat'))
                     or any(n['state'] in ACTIVE or n['state']=='waiting' for n in nodes.values())
                     or any(nodes[p]['state']!='accepted' for p in node['depends_on'])):
                 raise ValueError('Stale or nonterminal graph retry')

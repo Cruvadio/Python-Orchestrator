@@ -26,7 +26,7 @@ def archived(series, number, name):
     return b'diff --git ' + part
 
 
-async def replay(root, exhaust):
+async def replay(root, exhaust, *, adaptive=False):
     repo = root / 'repo'
     fixture(repo)
     config = root / 'config.json'
@@ -51,8 +51,19 @@ async def replay(root, exhaust):
             ],
         }
     )
+    if adaptive:
+        from orchestrator_cases import extract
+
+        pro = 'proxyapi/deepseek/deepseek-v4-pro-0813'
+        settings['additional_models'] = [pro]
+        settings['automation']['escalate'] = True
+        source = (repo / 'orders_checks.py').read_bytes()
+        entry['graph_shared_cases'] = [
+            row['id'] for row in extract(source, 'orders_checks.py', 'report.py')
+        ]
     save(config, settings)
     calls = []
+    models = []
 
     def launch(command, **kwargs):
         folder = Path(command[-1])
@@ -70,10 +81,28 @@ async def replay(root, exhaust):
         if name == 'amounts.py' and '4501' not in prompt:
             raise ValueError('Missing limit')
         retry = events.name == 'worker-2.jsonl'
-        if retry and 'A regression returned' not in prompt:
+        if adaptive and name == 'report.py':
+            models.append(model)
+            if 'test_cases' not in prompt or 'Traceback' in prompt:
+                raise ValueError('Missing examples or leaked traceback')
+            if len(models) > 1 and (
+                'ValueError' not in prompt or 'worker_line' not in prompt
+            ):
+                raise ValueError('Missing unittest feedback')
+        if retry and not adaptive and 'A regression returned' not in prompt:
             raise ValueError('Missing targeted feedback')
         if name == 'report.py' and calls.count(name) > (2 if exhaust else 1):
             data = archived('learning17', 1, name)
+        elif adaptive and name == 'report.py':
+            series = ROOT / 'contracts19'
+            task = read_object(series / '1' / 'before-retry.json')['nodes'][-1][
+                'task_id'
+            ]
+            status = read_object(series / 'jobs' / task / 'status.json')
+            report = read_object(Path(status['report_path']))
+            data = Path(report['patch']).read_bytes()
+            if sha256(data).hexdigest() != report['patch_sha256']:
+                raise ValueError('Modified failure fixture')
         else:
             data = archived('focused18', 3, name)
         (tree / name).write_bytes(FILES[name].encode())
@@ -95,8 +124,19 @@ async def replay(root, exhaust):
             async def call(tool, **kw):
                 return (await client.call_tool(tool, kw)).data
 
+            if adaptive:
+                preview = await call(
+                    'get_test_cases',
+                    repo='orders',
+                    files=list(FILES),
+                    checks=['orders'],
+                    limit=25,
+                )
+                if preview['total'] != 37:
+                    raise ValueError(preview['total'])
             result = await call(
                 'execute_task_graph',
+                allow_pro_on_repeat=adaptive,
                 repo='orders',
                 goal=GOAL,
                 files=list(FILES),
@@ -127,6 +167,24 @@ async def replay(root, exhaust):
                 result = await call(
                     'resume_task_graph', graph_id=gid, auto_accept=True, wait_seconds=60
                 )
+            if adaptive:
+                node = result['nodes'][-1]
+                if (
+                    models != [settings['model'], settings['model'], pro]
+                    or node.get('prior_failures') != 2
+                    or not node.get('escalation')
+                    or result['status'] != 'needs_review'
+                    or node['checks'] != {'orders': 'passed'}
+                    or node['state'] != 'ready_for_review'
+                ):
+                    raise ValueError((models, result))
+                verify_fixture(repo)
+                return {
+                    'models': models,
+                    'status': result['status'],
+                    'node': node,
+                    'cases': preview['total'],
+                }
             expected = 'accepted' if exhaust else 'ready_for_review'
             if result['status'] != expected or set(result['checks'].values()) != {
                 'passed'
@@ -156,7 +214,21 @@ async def replay(root, exhaust):
             }
 
 
+async def adaptive_replay():
+    with TemporaryDirectory() as temp:
+        result = await replay(Path(temp).resolve(), True, adaptive=True)
+        save(ROOT / 'stage20.json', {'offline': True, **result})
+        print(result)
+
+
 async def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--adaptive', action='store_true')
+    if parser.parse_args().adaptive:
+        await adaptive_replay()
+        return
     results = []
     for exhaust in (False, True):
         with TemporaryDirectory() as temp:

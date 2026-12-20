@@ -221,6 +221,14 @@ def request(disputed, entry=None, contracts=None):
         goals.extend(boundaries(entry or {}, node['files']))
         if contract.get('examples'):
             goals.append({'required_examples': contract['examples']})
+        if (entry or {}).get('graph_shared_cases') and report.get('test_cases', {}).get('shared'):
+            from orchestrator_cases import shared, table
+            rows = table(Path(report['repository_path']), report['base_commit'], entry,
+                         report['worker_files'], report['check_names'])
+            approved = shared(rows, entry)
+            if set(approved) != set(report['test_cases']['shared']):
+                raise ValueError('Test examples changed since execution')
+            goals.append({'test_cases': approved})
         if SECRET.search(diff) or SECRET.search(json.dumps(goals, ensure_ascii=False)):
             raise ValueError('Sensitive review data')
         issues = (report.get('quality') or {}).get('issues', [])

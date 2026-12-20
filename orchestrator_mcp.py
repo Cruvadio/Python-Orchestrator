@@ -427,6 +427,22 @@ def create_server(config, jobs, *, allow_file_selection=False,
             return settings, entry, path, base, {p: tracked[p] for p in paths}
         return settings, entry, path, base, paths
 
+    @mcp.tool
+    def get_test_cases(repo: str, files: list[str], checks: list[str],
+                       base_ref: str = 'HEAD', offset: int = 0, limit: int = 10) -> dict:
+        """Preview static input/output cases locally. Only graph_shared_cases IDs go to workers."""
+        from orchestrator_cases import table
+        _, entry, path, base, _ = scope(repo, base_ref, files)
+        if (not files or not checks or set(checks) - set(entry.get('container_checks', {}))
+                or offset < 0 or not 1 <= limit <= 25):
+            raise ToolError('Select registered files and container checks and a valid page')
+        review_digest(entry)
+        rows = table(path, base, entry, files, checks)
+        allowed = set(entry.get('graph_shared_cases', []))
+        return dict(base_ref=base, total=len(rows), cases=[
+            dict(row, shared=row['id'] in allowed) for row in rows[offset:offset + limit]
+        ])
+
     def indexed(repo, base_ref, files):
         _, entry, path, base, paths = scope(repo, base_ref, files, index=True)
         docs, stats = refresh(config.parent / '.orchestrator/index', path,
@@ -628,6 +644,12 @@ def create_server(config, jobs, *, allow_file_selection=False,
                                     config_path=config)
             if not decision['delegate']:
                 raise ToolError(decision['reason'])
+            if graph_job and graph_job.get('adaptive') and (
+                decision['model'] != tier_model(settings, 'flash')
+                or not decision.get('retry_model')
+                or decision['retry_model'] != tier_model(settings, 'pro')
+            ):
+                raise ToolError('Adaptive execution requires an enabled Flash to Pro route')
             if model is not None and model != decision['model']:
                 raise ToolError('Model selection changed. Call route_task.')
             model = decision['model']
@@ -686,6 +708,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'route': decision,
             'review_scope': review_scope,
             'graph_id': graph_job['graph_id'] if graph_job else None,
+            'previous_runs': graph_job.get('prior', []) if graph_job else [],
+            'allow_pro_on_repeat': graph_job.get('adaptive', False) if graph_job else False,
             'graph_policy': graph_job.get('policy') if graph_job else None,
         })
         write_json(folder / 'repository.json', {
@@ -1265,6 +1289,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 checks=options['checks'], files=node['files'], base_ref=base,
                 baseline=True, routing=routing,
                 graph_job=dict(task_id=node['task_id'],
+                               prior=[Path(p['report_path']).parent.name
+                                      for p in node.get('previous', [])],
+                               adaptive=options.get('allow_pro_on_repeat', False),
                                policy=options.get('review_digest'),
                                graph_id=graph['graph_id']),
             )
@@ -1278,7 +1305,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         entry = configured_repositories(settings).get(graph['repo'], {})
         allowed = entry.get('graph_auto_files')
         if (not isinstance(allowed, list)
-                or not graph['options']['flash_only']
+                or not (graph['options']['flash_only'] or graph['options'].get('allow_pro_on_repeat'))
                 or set(graph['options']['checks'])
                 != set(entry.get('container_checks', {}))):
             return
@@ -1288,6 +1315,10 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     or not all(f in allowed for f in node['files'])):
                 continue
             folder, report = finished(node['task_id'])
+            if graph['options'].get('allow_pro_on_repeat') and any(
+                a.get('model') != tier_model(settings, 'flash') for a in report['attempts']
+            ):
+                continue
             if (report.get('quality', {}).get('level', 'local') != 'local'
                     or (report.get('baseline') or {}).get('status') != 'passed'
                     or not report.get('isolation_image')
@@ -1389,16 +1420,20 @@ def create_server(config, jobs, *, allow_file_selection=False,
         risk: Literal['low', 'medium', 'high'], requires_investigation: bool,
         authorized: bool, base_ref: str = 'HEAD', max_batch: int = 10,
         flash_only: bool = True, max_parallel: int = 2,
+        allow_pro_on_repeat: bool = False,
     ) -> dict:
         """Start a reviewed plan. Authorization covers every worker group."""
         if not authorized or not 1 <= max_parallel <= 8:
             raise ToolError('Authorize graph execution and use 1–8 workers')
+        if flash_only and allow_pro_on_repeat:
+            raise ToolError('Flash-only mode forbids Pro')
         plan = decompose_task(
             repo, goal, files, checks, risk, requires_investigation,
             base_ref, max_batch, flash_only,
         )
         _, entry, path, _, _ = scope(repo, plan['base_ref'], files)
         opts = dict(checks=checks, risk=risk, flash_only=flash_only,
+                    allow_pro_on_repeat=allow_pro_on_repeat,
                     review_digest=review_digest(entry),
                     path=str(path), digest=check_digest(entry, checks))
         return tick(graphs.create(plan, opts, max_parallel))
@@ -1448,9 +1483,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
     @mcp.tool
     def retry_graph_node(graph_id: str, node_id: str, task_id: str,
                          authorized: bool) -> dict:
-        """Start one paid Flash replacement for a failed package. Resume by graph ID."""
+        """Retry one paid package using the graph's original Pro permission and failure history."""
         if not authorized:
-            raise ToolError('Authorize a new Flash package first')
+            raise ToolError('Authorize a replacement package first')
         def regression_names(graph, node):
             from orchestrator_graph_review import regressions
             return ['regression:' + k[:16] for k, _, _ in
@@ -1471,9 +1506,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
         risk: Literal['low', 'medium', 'high'], requires_investigation: bool,
         authorized: bool, base_ref: str = 'HEAD', max_batch: int = 10,
         max_parallel: int = 2, auto_accept: bool = False,
-        wait_seconds: int = 120,
+        wait_seconds: int = 120, allow_pro_on_repeat: bool = False,
     ) -> dict:
-        """Flash only. Auto-release scoped graph_auto_files after checks.
+        """Flash only by default. Explicitly allow Pro on repeated failures if authorized.
 
         Never writes the main checkout. Resume by ID, never resubmit.
         Review every combined diff page before using the result.
@@ -1482,7 +1517,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             raise ToolError('Invalid wait duration')
         graph = start_task_graph(
             repo, goal, files, checks, risk, requires_investigation,
-            authorized, base_ref, max_batch, True, max_parallel,
+            authorized, base_ref, max_batch, not allow_pro_on_repeat, max_parallel,
+            allow_pro_on_repeat,
         )
         return await drive(graph['graph_id'], wait_seconds, auto_accept)
 
