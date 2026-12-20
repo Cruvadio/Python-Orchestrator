@@ -343,6 +343,74 @@ def verify_counterexamples(config, graph, directory, entry, result):
     return result
 
 
+def check_review_probes(config, graph, directory, entry, result):
+    """Recheck explicitly trusted archived examples before recording acceptance."""
+    if result['status'] != 'accepted':
+        return
+    for case in entry.get('graph_review_probes', []):
+        if case['file'] not in selected(graph):
+            continue
+        if trusted_expected(entry, case) != 'verified_case':
+            raise ValueError('Unverified review probe')
+        command = case_command(case, selected(graph))
+        outcome = reproduce(config, graph, directory, command)
+        if outcome == 'match':
+            continue
+        if outcome != 'mismatch':
+            result.update(status='needs_review', requires_review=True)
+            return
+        node, = [n for n in graph['groups'] if case['file'] in n['files']]
+        receipt = register(config, graph, directory, result['patch_sha256'], case)
+        group = node['id']
+        result.setdefault('counterexamples', {})[group] = {
+            'status': 'confirmed', 'source': 'verified_case', **receipt,
+        }
+        from orchestrator_graph_costs import repair_hint
+        result.setdefault('probe_failures', {})[group] = repair_hint(json.dumps(case))
+        result.update(status='rework', requires_review=True)
+
+
+def confirmed_repair(config, graph, directory, digest, entry, result):
+    """Only one unambiguous, reproducible defect in a low-risk package."""
+    if (result.get('graph_id') != graph['graph_id']
+            or result.get('patch_sha256') != digest or graph['cancelled']):
+        raise ValueError('Stale graph review')
+    if result.get('status') != 'rework':
+        return None
+    decision = read_object(directory / 'decision.json')
+    evidence = result.get('counterexamples', {})
+    if (graph['options']['risk'] != 'low' or len(evidence) != 1
+            or not (graph['options']['flash_only'] or graph['options'].get('allow_pro_on_repeat'))
+            or any(n.get('previous') for n in graph['groups'])
+            or decision.get('status') != 'rework'
+            or decision.get('patch_sha256') != digest
+            or decision.get('tasks') != [n['task_id'] for n in graph['groups']]
+            or decision.get('checks') != result.get('checks')
+            or not decision.get('checks')
+            or set(decision['checks'].values()) != {'passed'}):
+        return None
+    group, item = next(iter(evidence.items()))
+    node = next((n for n in graph['groups'] if n['id'] == group), None)
+    if (not node or node['state'] != 'accepted'
+            or node['task_type'] != 'small_fix'
+            or not set(node['files']) <= set(entry.get('graph_auto_files', []))
+            or decision.get('rejected') != [group]
+            or not decision.get('repairs', {}).get(group)
+            or item.get('status') != 'confirmed'
+            or item.get('source') not in ('manual', 'decimal_contract', 'verified_case')):
+        return None
+    for key, case, command in regressions(config, graph, node['files']):
+        if key != item.get('id'):
+            continue
+        if item['source'] != 'manual' and trusted_expected(entry, case) != item['source']:
+            return None
+        if reproduce(config, graph, directory, command) != 'mismatch':
+            return None
+        return {'node_id': group, 'task_id': node['task_id'], 'case_id': key,
+                'patch_sha256': digest, 'rule': decision['repairs'][group]}
+    return None
+
+
 def validated(config, graph, finished):
     rows = []
     for node in graph['groups']:
@@ -372,6 +440,7 @@ def local(node, report, entry, graph, checks):
     files = node['files']
     return bool(
         node.get('automatic') is True
+        and not node.get('previous')
         and opts['risk'] == 'low'
         and (
             opts['flash_only']

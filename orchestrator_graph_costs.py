@@ -27,7 +27,7 @@ def repair_hint(text):
 HINTS = {
     'exact_int': 'Enforce the stated exact integer requirement with type(value) is int. Reject bool and all other subclasses of int.',
     'digits': 'Handle valid decimal inputs even when Python limits integer string conversions to 640 digits. Use small chunks without changing global limits.',
-    'cancelled': 'Check cancellation before validating amounts. Respect optional fields.',
+    'cancelled': 'Skip cancelled winners before reading or validating amount and currency, even when both fields are missing. Only literal True means cancelled.',
     'rounding': 'Recheck exact rounding at half units for both signs.',
     'mutation': 'Preserve the original inputs and avoid in-place mutation.',
     'validation': 'Check missing and invalid fields against the stated contract.',
@@ -40,6 +40,12 @@ def record(directory, graph, result, write):
     """Retain charges across retries even if the latest decision changes."""
     review = result.get('review')
     verified = result.get('counterexamples', {})
+    failures = dict(result.get('probe_failures', {}))
+    for key, answer in (review or {}).get('answer', {}).items():
+        if answer != 'PASS' and (
+            not verified or verified.get(key, {}).get('status') == 'confirmed'
+        ):
+            failures[key] = repair_hint(answer)
     if review:
         usage_dir = directory / 'review-usage'
         usage_dir.mkdir(exist_ok=True)
@@ -55,18 +61,8 @@ def record(directory, graph, result, write):
             'checks': result.get('checks', {}),
             'patch_sha256': result.get('patch_sha256'),
             'requires_review': result.get('requires_review', True),
-            'repairs': {
-                key: repair_hint(answer)
-                for key, answer in (review or {}).get('answer', {}).items()
-                if answer != 'PASS'
-                and (not verified or verified.get(key, {}).get('status') == 'confirmed')
-            },
-            'rejected': [
-                key
-                for key, answer in (review or {}).get('answer', {}).items()
-                if answer != 'PASS'
-                and (not verified or verified.get(key, {}).get('status') == 'confirmed')
-            ],
+            'repairs': failures,
+            'rejected': list(failures),
         },
     )
 

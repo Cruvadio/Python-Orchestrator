@@ -322,6 +322,12 @@ def prepare(*, focused=False, joint=False):
             from orchestrator_quality import decimal_proof
 
             entry = settings['repositories']['orders']
+            if SERIES.parent.name == 'repair27':
+                from benchmarks.stage27 import CANCELLED
+                from orchestrator_cases import digest
+
+                entry['graph_verified_cases'] = [digest(CANCELLED)]
+                entry['graph_review_probes'] = [CANCELLED]
             entry['graph_review_checks']['amounts.py'] = decimal_proof(
                 'amounts.py', PROFILE
             )

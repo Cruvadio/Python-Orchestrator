@@ -140,6 +140,11 @@ def review_digest(entry):
         for v in sources.values()
     ):
         raise ValueError('Expected graph_test_files mapping to lists of paths')
+    probes = entry.get('graph_review_probes', [])
+    from orchestrator_cases import digest
+    if (not isinstance(probes, list) or len(probes) > 8
+            or any(not isinstance(p, dict) or digest(p) not in verified for p in probes)):
+        raise ValueError('Expected up to eight verified graph review probes')
     if mapping or shared or cases or sources or verified:
         policy = [mapping, entry.get('graph_auto_files', [])]
         if shared:
@@ -148,6 +153,8 @@ def review_digest(entry):
             policy.append(dict(cases=sorted(cases), sources=sources))
         if verified:
             policy.append(dict(verified=sorted(verified)))
+        if probes:
+            policy.append(dict(probes=probes))
         return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
@@ -235,7 +242,8 @@ class Graphs:
             node['state'] = state
 
     def retry(self, graph_id, node_id, task_id, status, launch, regression_names=None,
-              *, preserve_dependents=False, reviewed_rule=None, reviewed_digest=None):
+              *, preserve_dependents=False, reviewed_rule=None, reviewed_digest=None,
+              confirmed=None):
         """Only explicit retries may replace a finished worker."""
         def requeue(graph):
             nodes = {n['id']: n for n in graph['groups']}
@@ -247,6 +255,22 @@ class Graphs:
                     or any(nodes[p]['state']!='accepted' for p in node['depends_on'])):
                 raise ValueError('Stale or nonterminal graph retry')
             report = read_object(Path(node['report_path']))
+            if confirmed is not None:
+                directory = self.path(graph_id).parent
+                result = read_object(directory / 'review.json')
+                decision = read_object(directory / 'decision.json')
+                item = result.get('counterexamples', {}).get(node_id, {})
+                marker = directory / 'automatic-repair.json'
+                if (marker.exists() or node.get('previous') or node['state'] != 'accepted'
+                        or confirmed['task_id'] != task_id or confirmed['node_id'] != node_id
+                        or result.get('status') != 'rework'
+                        or result.get('patch_sha256') != confirmed['patch_sha256']
+                        or decision.get('patch_sha256') != confirmed['patch_sha256']
+                        or decision.get('rejected') != [node_id]
+                        or decision.get('repairs', {}).get(node_id) != confirmed['rule']
+                        or item.get('status') != 'confirmed'
+                        or item.get('id') != confirmed['case_id']):
+                    raise ValueError('Stale or repeated automatic repair')
             if report.get('cost_incomplete') or report.get('cost_rub') is None:
                 raise ValueError('Resolve unknown cost before retrying')
             if reviewed_rule is not None:
@@ -288,6 +312,8 @@ class Graphs:
                         raise ValueError('Dependent work already exists')
                     affected.add(child['id'])
                     child.update(state='waiting', reason=None)
+            if confirmed is not None:
+                self.write(marker, {'request': confirmed, 'review': result, 'decision': decision})
             node.setdefault('previous', []).append({
                 key: node.pop(key) for key in ('task_id','report_path')
             })

@@ -314,6 +314,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'Use execute_task_graph for authorized bounded graphs. '
             'For multiple ready graphs, preview review_task_graphs with '
             'their exact patch digests. Only authorize paid reviews explicitly. '
+            'Preview repair_task_graphs for confirmed defects after batch review. '
+            'Only authorize replacements and renewed CLI review with permission. '
             'Use start_task_graph for manual parallel execution. '
             'Review each full patch before decide_graph_node. '
             'Keep local and blocked groups with Codex. Validate each ready '
@@ -1477,9 +1479,11 @@ def create_server(config, jobs, *, allow_file_selection=False,
             return result
 
     def store_verdict(graph, directory, entry, result, authorized):
+        from orchestrator_graph_review import check_review_probes
         if result.get('review'):
             from orchestrator_graph_review import verify_counterexamples
             verify_counterexamples(config, graph, directory, entry, result)
+        check_review_probes(config, graph, directory, entry, result)
         write_json(directory / ('review.json' if authorized else 'preview.json'), result)
         if authorized or result['status'] != 'needs_review':
             record(directory, graph, result, write_json)
@@ -1491,8 +1495,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         persistent Codex review of disputed groups. Never applies changes."""
         return review_one(graph_id, patch_sha256, authorized)
 
-    @mcp.tool
-    def review_task_graphs(patches: dict[str, str], authorized: bool = False) -> dict:
+    def review_batch(patches: dict[str, str], authorized: bool = False) -> dict:
         """Batch ready graphs by session. Pass graph IDs mapped to patch SHA-256.
         Default is local planning only. Authorized execution rechecks each graph
         and can spend up to one CLI review per graph. Never applies patches."""
@@ -1694,6 +1697,70 @@ def create_server(config, jobs, *, allow_file_selection=False,
                                          graph_status, launch_graph_node, regression_names,
                                          preserve_dependents=preserve_dependents,
                                          reviewed_rule=reviewed_rule, reviewed_digest=reviewed_digest))
+
+    @mcp.tool
+    async def repair_task_graphs(patches: dict[str, str], authorized: bool = False,
+                                 wait_seconds: int = 1200) -> dict:
+        """Preview confirmed review defects. When authorized, replace at most
+        one node per graph, retest descendants and review changed graphs once.
+        May spend worker and CLI credits. Never apply or commit changes."""
+        from orchestrator_graph_review import confirmed_repair
+
+        if not 1 <= len(patches) <= 32 or not 1 <= wait_seconds <= 3600:
+            raise ToolError('Expected 1–32 graphs and 1–3600 seconds')
+
+        def candidate(key, digest):
+            with locked_config(graphs.path(key)):
+                graph, _, directory = checked_graph(key, digest)
+                if (directory / 'automatic-repair.json').exists():
+                    return None
+                entry = configured_repositories(read_object(config))[graph['repo']]
+                return confirmed_repair(
+                    config, graph, directory, digest, entry,
+                    read_object(directory / 'review.json'),
+                )
+
+        plan = {}
+        for key, digest in patches.items():
+            item = await asyncio.to_thread(candidate, key, digest)
+            if item:
+                plan[key] = item
+        response = {'eligible': plan, 'results': {}, 'review': None}
+        if not authorized or not plan:
+            return response
+        changed = {}
+        for key, item in plan.items():
+            await asyncio.to_thread(
+                graphs.retry, key, item['node_id'], item['task_id'],
+                graph_status, launch_graph_node, preserve_dependents=True,
+                confirmed=item,
+            )
+            result = await drive(key, wait_seconds, True)
+            response['results'][key] = result
+            if result['status'] in ('accepted', 'ready_for_review'):
+                if result['patch_sha256'] == patches[key]:
+                    raise ToolError('Replacement did not change the patch')
+                changed[key] = result['patch_sha256']
+        if changed:
+            response['review'] = await asyncio.to_thread(review_batch, changed, True)
+        return response
+
+    @mcp.tool
+    async def review_task_graphs(patches: dict[str, str], authorized: bool = False,
+                                 auto_repair: bool = False) -> dict:
+        """Plan or review graph IDs mapped to exact patch SHA-256 values.
+        authorized permits CLI review. Also set auto_repair only when allowed
+        one worker replacement per confirmed graph and a second CLI review.
+        Original verdicts are in results, later outcomes in repairs. Never applies."""
+        if auto_repair and not authorized:
+            raise ToolError('Automatic repair requires explicit authorization')
+        batch_result = await asyncio.to_thread(review_batch, patches, authorized)
+        if auto_repair:
+            failed = {key: patches[key] for key, row in batch_result['results'].items()
+                      if row['status'] == 'rework'}
+            if failed:
+                batch_result['repairs'] = await repair_task_graphs(failed, True)
+        return batch_result
 
     @mcp.tool
     def get_graph_costs(graph_ids: list[str]) -> dict:
