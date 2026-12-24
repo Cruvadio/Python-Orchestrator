@@ -5,10 +5,12 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryFile
 from time import monotonic, time
 from uuid import UUID, uuid4
 
-from orchestrator import locked_config, read_object
+from orchestrator import locked_config, read_object, stop_process, windows_job
 
 
 def save(path, data):
@@ -17,7 +19,7 @@ def save(path, data):
 
 
 def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
-          reviewer=False, effort='medium'):
+          reviewer=False, effort='medium', cancelled=None):
     """Keep sessions private by default. Resume only this folder's own ID."""
     if effort not in ('low', 'medium', 'high'):
         raise ValueError('Invalid review effort')
@@ -60,9 +62,13 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
             command.extend(['--output-last-message', str(result)])
             if session:
                 command.append(session)
-            subprocess.run([*command, '-'], input=prompt.encode('utf-8'),
-                           stdout=stdout, stderr=stderr,
-                           timeout=900, check=True)
+            if cancelled is None:
+                subprocess.run([*command, '-'], input=prompt.encode('utf-8'),
+                               stdout=stdout, stderr=stderr,
+                               timeout=900, check=True)
+            else:
+                cancellable_review([*command, '-'], prompt, stdout, stderr,
+                                   cancelled)
     if persist:
         started_ids = [e['thread_id'] for e in events(path, stage)
                        if e.get('type') == 'thread.started']
@@ -72,6 +78,30 @@ def codex(path, stage, prompt, schema, model, *, session=None, persist=False,
     duration = round(monotonic() - started, 2)
     answer = read_object(result) if schema is not None else result.read_text(encoding='utf8')
     return answer, codex_usage(path, stage), duration
+
+
+def cancellable_review(command, prompt, stdout, stderr, cancelled):
+    if cancelled():
+        raise InterruptedError('Review cancelled before launch')
+    with TemporaryFile() as source:
+        source.write(prompt.encode('utf-8'))
+        source.seek(0)
+        process = subprocess.Popen(
+            command, stdin=source, stdout=stdout, stderr=stderr,
+            start_new_session=sys.platform != 'win32',
+        )
+        with windows_job(process) as terminate:
+            deadline = monotonic() + 900
+            while process.poll() is None:
+                if cancelled() or monotonic() >= deadline:
+                    stop_process(process, terminate)
+                    raise InterruptedError('Review interrupted')
+                try:
+                    process.wait(timeout=.2)
+                except subprocess.TimeoutExpired:
+                    continue
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
 
 
 def events(path, stage):
@@ -205,7 +235,8 @@ class Reviewer:
     def __init__(self, root, alias, repo, model='gpt-6.2-sol',
                  context_limit=100000, max_turns=20, *, graph_scope=None,
                  graph_guard=None, cache_window_seconds=600, adaptive_cache=False,
-                 effort='medium'):
+                 effort='medium', cancelled=None):
+        self.cancelled = cancelled
         if (type(context_limit) is not int or context_limit < 24000
                 or type(max_turns) is not int or max_turns < 1
                 or type(cache_window_seconds) is not int or cache_window_seconds < 0
@@ -339,11 +370,14 @@ class Reviewer:
                 raise ValueError('Redirected session directory')
             stage = f"turn-{state['turns'] + 1}"
             session = state.get('session')
+            if self.cancelled and self.cancelled():
+                raise InterruptedError('Review stopped before dispatch')
             state['pending'] = key
             atomic(self.path, state)
             answer, total, seconds = codex(
                 folder, stage, prompt, schema, self.model, session=session,
                 persist=True, reviewer='graph' if self.graph else True,
+                **({'cancelled': self.cancelled} if self.cancelled else {}),
                 **({'effort': self.effort} if self.effort != 'medium' else {}),
             )
             thread = read_object(folder / 'review-thread.json')

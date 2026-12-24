@@ -1,5 +1,6 @@
 """Count actual worker attempts and distinct reviewer turns per graph."""
 
+from math import isfinite
 from pathlib import Path
 
 from benchmarks.summarize import codex_credits
@@ -67,13 +68,19 @@ def record(directory, graph, result, write):
     )
 
 
+def amount(value):
+    return type(value) in (float, int) and isfinite(value) and value >= 0
+
+
 def costs(paths):
     """Compute portfolio cost per acceptance, including rejected work."""
     seen = set()
+    reports = set()
     credits = rubles = 0
     initial = repairs = unattributed = 0
     completed = 0
-    turns = set()
+    turns = {}
+    attempts = 0
     unknown = False
     details = []
     for path in paths:
@@ -98,16 +105,45 @@ def costs(paths):
         details.append({'graph_id': graph['graph_id'], 'accepted': accepted})
         for node in graph['groups']:
             for index, run in enumerate([*node.get('previous', []), node]):
-                if not run.get('task_id') or run['task_id'] in seen:
+                if not run.get('task_id'):
+                    continue
+                if run['task_id'] in seen:
+                    unknown = True
                     continue
                 seen.add(run['task_id'])
                 if not run.get('report_path'):
                     unknown = True
                     continue
-                report = read_object(Path(run['report_path']))
-                rubles += report.get('cost_rub') or 0
-                first = (report.get('attempts') or [{}])[0].get('cost_rub')
-                total = report.get('cost_rub') or 0
+                path_to_report = Path(run['report_path']).resolve()
+                if path_to_report in reports:
+                    unknown = True
+                    continue
+                reports.add(path_to_report)
+                report = read_object(path_to_report)
+                history = report.get('attempts')
+                # Legacy one-run reports did not always include attempt details.
+                if 'attempts' not in report:
+                    attempts += 1
+                elif isinstance(history, list) and all(isinstance(a, dict) for a in history):
+                    attempts += len(history)
+                else:
+                    unknown = True
+                    history = None
+                total = report.get('cost_rub')
+                if not amount(total):
+                    unknown = True
+                    continue
+                rubles += total
+                if history == [] and total:
+                    unknown = True
+                first = None
+                if history:
+                    charges = [a.get('cost_rub') for a in history]
+                    if (all(amount(c) for c in charges)
+                            and round(sum(charges), 6) == round(total, 6)):
+                        first = min(charges[0], total)
+                    elif total or any(c is not None for c in charges):
+                        unknown = True
                 if index:
                     repairs += total
                 elif first is None:
@@ -115,17 +151,25 @@ def costs(paths):
                 else:
                     initial += first
                     repairs += total - first
-                unknown |= bool(
-                    report.get('cost_incomplete') or report.get('cost_rub') is None
-                )
+                unknown |= report.get('cost_incomplete') is not False
         for turn in (directory / 'review-usage').glob('*.json'):
-            if turn.name not in turns:
-                credits += codex_credits(read_object(turn))
-                turns.add(turn.name)
+            receipt = read_object(turn)
+            usage = (receipt.get('input_tokens'), receipt.get('cached_input_tokens', 0),
+                     receipt.get('output_tokens'))
+            if (not all(type(n) is int and n >= 0 for n in usage)
+                    or usage[1] > usage[0]):
+                unknown = True
+                continue
+            if turn.name in turns:
+                unknown |= turns[turn.name] != receipt
+            else:
+                turns[turn.name] = receipt
+                credits += codex_credits(receipt)
     return {
         'graphs': details,
         'completed': completed,
         'worker_runs': len(seen),
+        'worker_attempts': attempts,
         'review_turns': len(turns),
         'proxy_rub': round(rubles, 6),
         'cli_credits': round(credits, 8),
@@ -140,5 +184,6 @@ def costs(paths):
         'rub_per_completed': round(rubles / completed, 6)
         if completed and not unknown
         else None,
-        'credits_per_completed': round(credits / completed, 8) if completed else None,
+        'credits_per_completed': round(credits / completed, 8)
+        if completed and not unknown else None,
     }

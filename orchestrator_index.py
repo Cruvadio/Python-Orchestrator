@@ -358,8 +358,8 @@ def suggestions(docs, paths, goal, seeds, limit):
         partial=any(p.endswith('.py') and p not in docs for p in paths))
 
 
-def inspect_file(docs, path, offset, limit):
-    edges, calls = links(docs)
+def inspect_file(docs, path, offset, limit, *, relations=None):
+    edges, calls = relations if relations is not None else links(docs)
     records = [dict(kind='module', name=module_name(path))]
     records.extend(docs[path]['symbols'])
     records.extend(dict(kind=kind, file=other)
@@ -373,6 +373,37 @@ def inspect_file(docs, path, offset, limit):
     return dict(file=path, records=records[offset:end],
                 next_offset=end if end < len(records) else None,
                 tests=tests[:limit])
+
+
+def inspect_related(docs, paths, goal, seeds, limit, per_file):
+    """Rank once and inspect a single revision. Only expose in-scope import edges."""
+    relations = links(docs)
+    edges, _ = relations
+    ranked, reasons = rank(docs, paths, goal, seeds, edges)
+    roots = sorted(seeds) or ranked[:3]
+    related = set(roots)
+    for root in roots:
+        related.update(p for p, _ in edges[root])
+    order = [p for p in dict.fromkeys([*roots, *sorted(related - set(roots)), *ranked])
+             if p in docs]
+    items = []
+    skipped = sorted(set(paths) - docs.keys())
+    for name in order[:limit]:
+        # Skip the module record; inspect_code offsets include it.
+        page = inspect_file(docs, name, 1, per_file, relations=relations)
+        # A definition, import or call can be reached from multiple roots.
+        definitions = [r for r in page['records']
+                       if r['kind'] in ('class', 'function', 'method')]
+        imports = sorted(p for p, kind in edges[name] if kind == 'import')
+        tests = sorted({p for p, _ in edges[name] if is_test(p)})
+        items.append(dict(file=name, blob=paths[name], match=reasons.get(name, 'keyword'),
+                          definitions=definitions, imports=imports[:per_file],
+                          tests=tests[:per_file],
+                          next_offset=page['next_offset']))
+    more = max(0, len(order) - limit)
+    return dict(files=items, skipped=skipped[:limit], skipped_count=len(skipped), more=more,
+                partial=bool(skipped or more or any(i['next_offset'] for i in items)),
+                scope='registered_python_static', detail_tool='inspect_code')
 
 
 def hint(docs, goal):

@@ -22,6 +22,7 @@ FAILED = {'failed', 'rejected', 'cancelled', 'local', 'blocked'}
 
 def integrate(repo, original, nodes, directory):
     """Replay approved patches in order without changing a branch or index."""
+    nodes = list(nodes)
     if not nodes:
         return original
     with TemporaryDirectory(dir=directory) as tmp:
@@ -158,7 +159,7 @@ def review_digest(entry):
         return sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
-def final_checks(config, graph, directory, *, probe=None):
+def final_checks(config, graph, directory, *, probe=None, cancelled=None):
     """Test the union, including changes from independent siblings."""
     settings = read_object(config)
     entry = configured_repositories(settings)[graph['repo']]
@@ -168,7 +169,7 @@ def final_checks(config, graph, directory, *, probe=None):
     base = graph['base_ref']
     if (graph['cancelled'] or not graph['groups']
             or any(n['state'] != 'accepted' for n in graph['groups'])
-            or resolve_base(repo, 'HEAD', env) != base
+            or resolve_base(repo, 'HEAD', env) != opts.get('head', base)
             or config_path(entry['path'], config.parent, 'repo') != repo
             or any(set(node['files']) - set(entry.get('worker_files') or [])
                    for node in graph['groups'])
@@ -193,7 +194,7 @@ def final_checks(config, graph, directory, *, probe=None):
     return run_baseline(
         repo, tip, directory, directory, checks,
         timeout(settings, 'check_timeout_seconds', 120), env,
-        isolation=docker,
+        isolation=docker, cancelled=cancelled,
     )
 
 

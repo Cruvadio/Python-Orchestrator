@@ -35,4 +35,8 @@ py-modules = [
     "orchestrator_context", "orchestrator_batch", "orchestrator_plan",
     "orchestrator_graph", "orchestrator_feedback", "orchestrator_assertions",
     "orchestrator_sessions", "orchestrator_audit", "orchestrator_contracts",
+    "orchestrator_series", "orchestrator_summary",
+    "orchestrator_usage", "orchestrator_usage_links", "orchestrator_usage_gui",
+    "orchestrator_checkpoints", "orchestrator_diagnostics",
+    "orchestrator_forecast",
 ]

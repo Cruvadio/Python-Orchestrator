@@ -14,6 +14,7 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from orchestrator_usage_gui import UsagePanel
 
 from orchestrator import (
     PROVIDERS,
@@ -609,6 +610,93 @@ class AutomationPanel(ttk.Frame):
             self.message.configure(text=str(error))
 
 
+def series_rows(jobs):
+    """Read the most recent local receipts. Never advance an operation."""
+    from orchestrator_series import operation, series_root
+
+    rows = []
+    for path in series_root(jobs).glob('*/status.json'):
+        try:
+            item = operation(jobs, path.parent.name)
+            graphs = item['graphs']
+            costs = item['costs']
+            if item['kind'] == 'series':
+                done = sum(g['status'] == 'accepted' for g in graphs.values())
+                progress = f'{done}/{len(graphs)} принято'
+            else:
+                checks = item.get('checks', [])
+                progress = f'Проверок завершено: {len(checks)}'
+            last = (item['events'] or [{}])[-1].get('event', '')
+            if (path.parent / 'cancel.requested').exists() and (
+                    item['status'] in ('queued', 'running')):
+                last = 'Запрошена отмена'
+            rub = costs.get('proxy_rub', '—')
+            if costs.get('cost_incomplete'):
+                rub = f'{rub} (неполно)'
+            rows.append((item['created'], item['id'], (
+                datetime.fromtimestamp(item['created']).strftime('%d.%m %H:%M'),
+                item['repo'], item['status'], progress, rub, last,
+            )))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(rows, reverse=True)[:100]
+
+
+class SeriesPanel(ttk.Frame):
+    def __init__(self, parent, config):
+        super().__init__(parent, padding=8)
+        self.jobs = config.parent / '.orchestrator/mcp-jobs'
+        fields = [('Начало', 100), ('Репозиторий', 125), ('Статус', 125),
+                  ('Результат', 165), ('API, ₽', 85), ('Событие', 135)]
+        self.tree = ttk.Treeview(self, columns=[k for k, _ in fields],
+                                 show='headings', selectmode='browse')
+        for key, width in fields:
+            self.tree.heading(key, text=key)
+            self.tree.column(key, width=width)
+        scroll = ttk.Scrollbar(self, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.detail = ttk.Entry(self, state='readonly')
+        self.detail.pack(side='bottom', fill='x', pady=(6, 0))
+        scroll.pack(side='right', fill='y')
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', self.show_id)
+        self.pending = Queue()
+        self.loading = False
+        self.after(500, self.refresh)
+
+    def show_id(self, _event=None):
+        selection = self.tree.selection()
+        self.detail.configure(state='normal')
+        self.detail.delete(0, 'end')
+        self.detail.insert(0, selection[0] if selection else '')
+        self.detail.configure(state='readonly')
+
+    def refresh(self):
+        if not self.pending.empty():
+            rows = self.pending.get_nowait()
+            self.loading = False
+            stale = set(self.tree.get_children())
+            for index, (_, key, values) in enumerate(rows):
+                if key in stale:
+                    self.tree.item(key, values=values)
+                    self.tree.move(key, '', index)
+                    stale.remove(key)
+                else:
+                    self.tree.insert('', index, iid=key, values=values)
+            if stale:
+                self.tree.delete(*stale)
+        if self.winfo_viewable() and not self.loading:
+            self.loading = True
+            Thread(target=self.load, daemon=True).start()
+        self.after(1000, self.refresh)
+
+    def load(self):
+        try:
+            self.pending.put(series_rows(self.jobs))
+        except OSError:
+            self.pending.put([])
+
+
 class OrchestratorWindow:
     def __init__(self, root, config_path):
         self.root = root
@@ -817,6 +905,8 @@ class OrchestratorWindow:
         tabs.insert(1, self.automation, text='Автоматизация')
         self.statistics = StatisticsPanel(tabs, self)
         tabs.insert(2, self.statistics, text='Статистика')
+        tabs.add(SeriesPanel(tabs, self.config_path), text='Серии и проверки')
+        tabs.add(UsagePanel(tabs, self.config_path), text='Расходы Codex')
         history = ttk.LabelFrame(results_area, text='История задач', padding=6)
         history.columnconfigure(0, weight=1)
         history.rowconfigure(0, weight=1)

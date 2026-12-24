@@ -382,17 +382,24 @@ def repository_files(repo, ref):
 
 
 @contextmanager
-def locked_config(path):
+def locked_config(path, *, blocking=True):
     with path.with_suffix(path.suffix + '.lock').open('a+b') as handle:
         if os.name == 'nt':
             import msvcrt
 
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            try:
+                msvcrt.locking(handle.fileno(), mode, 1)
+            except PermissionError as exc:
+                if blocking:
+                    raise
+                raise BlockingIOError('Busy') from exc
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            fcntl.flock(handle, flags)
         # Closing the lock file releases the OS lock on both platforms.
         yield
 
@@ -615,6 +622,18 @@ def tail(path, limit):
         return stream.read(limit).decode('utf-8', errors='replace')
 
 
+def log_seal(path):
+    if path.resolve() != path.absolute() or not path.is_file():
+        raise ValueError('Unsafe check log')
+    digest = sha256()
+    size = 0
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+            size += len(chunk)
+    return dict(log_bytes=size, log_sha256=digest.hexdigest())
+
+
 def run_checks(checks, worktree, run_dir, number, limit, env, cancelled=None,
                isolation=None):
     results = []
@@ -623,8 +642,13 @@ def run_checks(checks, worktree, run_dir, number, limit, env, cancelled=None,
         runner = isolation.run_check if isolation else run_process
         status, code = runner(command, worktree, log, limit, env,
                               cancelled=cancelled)
+        try:
+            integrity = log_seal(log)
+        except (ValueError, OSError):
+            integrity = {}
         results.append({
             'name': name, 'status': status, 'exit_code': code, 'log': log.name,
+            **integrity,
         })
         if status == 'cancelled':
             break

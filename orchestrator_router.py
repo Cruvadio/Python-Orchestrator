@@ -11,10 +11,11 @@ from orchestrator import (
     read_object, safe_worker_path,
 )
 from orchestrator_batch import estimate
+from orchestrator_forecast import preview
 
 
-def ollama_available(model):
-    """Probe only local weights with tool support. Never pull a model."""
+def ollama_available(model, *, require_tools=True):
+    """Probe only local weights. Workers require tools. Never pull a model."""
     name = model.removeprefix('ollama/')
     if not re.fullmatch(r'[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+', name):
         return False
@@ -28,6 +29,7 @@ def ollama_available(model):
             return False
         tags = json.loads(reply.read(1048576))['models']
         if not any(t.get('name') == name and not t.get('remote_host')
+                   and not t.get('remote_model')
                    for t in tags):
             return False
         connection.request('POST', '/api/show', json.dumps({'model': name}),
@@ -36,7 +38,7 @@ def ollama_available(model):
         data = json.loads(reply.read(1048576))
         return (reply.status == 200 and not data.get('remote_host')
                 and not data.get('remote_model')
-                and 'tools' in data.get('capabilities', []))
+                and (not require_tools or 'tools' in data.get('capabilities', [])))
     except (ValueError, KeyError, TypeError, AttributeError,
             OSError, HTTPException):
         return False
@@ -90,6 +92,14 @@ def reliable(stats):
     return stats['samples'] < 5 or stats['passed'] * 5 >= stats['samples'] * 3
 
 
+def preview_route(settings, repo, assessment, files, checks, files_count=None,
+                  config_path=None):
+    decision = assess_route(settings, repo, assessment, files, checks,
+                            files_count, config_path)
+    forecast = preview(settings, config_path, repo, decision, files, checks)
+    return dict(decision, forecast=forecast)
+
+
 def cli_route(settings, path, task):
     fields = task.get('routing')
     if not isinstance(fields, dict):
@@ -118,8 +128,8 @@ def cli_route(settings, path, task):
         if (not isinstance(task.get(key), list) or not task[key]
                 or not all(isinstance(item, str) for item in task[key])):
             raise ValueError(f'Provide explicit {key}')
-    return assess_route(settings, task['repo'], assessment, task['files'],
-                        task['checks'], config_path=path)
+    return preview_route(settings, task['repo'], assessment, task['files'],
+                         task['checks'], config_path=path)
 
 
 SIMPLE_TASKS = {'unit_test', 'crud', 'null_handling', 'sql', 'small_fix'}
