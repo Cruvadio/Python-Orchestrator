@@ -85,9 +85,11 @@ def _blockers(state):
         rows.append(row)
     for check in state.get('checks', []):
         if check['status'] != 'passed':
-            rows.append(dict(check=check['name'], reason=check['status'],
-                             exit_code=check.get('exit_code'),
-                             action='inspect_check_log'))
+            row = dict(check=check['name'], reason=check['status'],
+                       exit_code=check.get('exit_code'), action='inspect_check_log')
+            if check.get('issues'):
+                row['issues'] = check['issues']
+            rows.append(row)
     return rows
 
 
@@ -177,7 +179,8 @@ def response(state, compact=True, cursor=None):
             task_logs='get_task_result',
         )
     else:
-        result.update(results=[], costs=dict(proxy_rub=0, cli_credits=0))
+        result.update(results=[], costs=dict(proxy_rub=0, cli_credits=0),
+                      scope='revision_only')
         missing = max(0, state.get('total', len(checks)) - len(checks))
         if state['status'] in ('queued', 'running'):
             result['pending'] = missing

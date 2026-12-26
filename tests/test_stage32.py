@@ -242,6 +242,9 @@ class CompletedSeriesTest(SeriesFixture):
             revoked = (await self.client.call_tool('resume_checkpoint', ref)).data
             self.assertEqual(revoked['status'], 'stale')
             self.assertEqual(revoked['artifacts'], {})
+            context = (await self.client.call_tool('get_project_context', ref)).data
+            self.assertEqual(context['status'], 'stale')
+            self.assertEqual(context['items'], [])
             write_json(path, original)
             next((self.root / '.orchestrator/runs').glob('*/changes.patch')).unlink()
             stale = (await self.client.call_tool('resume_checkpoint', ref)).data

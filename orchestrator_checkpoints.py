@@ -10,12 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator import (
     check_digest, check_field, config_path, configured_repositories, git,
-    read_object, repository_tree, run_environment,
+    read_object, repository_tree, run_environment, working_tree_changed,
 )
 from orchestrator_index import MAX_BYTES, local_paths, parse
 from orchestrator_review import archive
 from orchestrator_router import SENSITIVE_PATH
-from orchestrator_series import directory, fingerprint
+from orchestrator_series import directory, fingerprint, verify_workflow
 from orchestrator_summary import payload_size
 from benchmarks.stage32 import forecast
 
@@ -151,8 +151,8 @@ class Checkpoints:
         result = dict(id=key, kind=kind, status=status, base_ref=data['base_ref'])
         if kind == 'workflow':
             names = plan['checks']
-            if (set(names) - set(data['checks'])
-                    or plan['digest'] != check_digest(entry, names)):
+            verify_workflow(entry, plan)
+            if set(names) - set(data['checks']):
                 raise ValueError('Workflow checks changed')
             result['checks'] = {r['name']: outcome(r['status'])
                                 for r in state.get('checks', []) if r['name'] in names}
@@ -255,11 +255,14 @@ class Checkpoints:
         self.root.mkdir(exist_ok=True)
         if self.root.resolve() != self.root:
             raise ValueError('Redirected checkpoint storage')
+        missing = missing_checks(data, data['artifacts'])
+        if workflow_id and working_tree_changed(path):
+            missing = sorted(checks)
         self.write(self.root / (key + '.json'), data)
         return dict(checkpoint_id=key, previous_id=previous_id, saved_at=data['saved_at'],
                     base_ref=base, local_digest=fingerprint(local),
                     unverified=['summary', 'assumptions', 'permissions'],
-                    missing_checks=missing_checks(data, data['artifacts']))
+                    missing_checks=missing)
 
     def verify(self, repo, key):
         data = self.load(key)
@@ -282,7 +285,17 @@ class Checkpoints:
             stale.append('files_unavailable')
         if data['checks'] and data['check_digest'] != check_digest(entry, data['checks']):
             stale.append('checks_changed')
-        return data, path, entry, stale
+        current = {}
+        try:
+            current = self.artifacts(data, path, entry)
+            if (data['operation_kind'] == 'workflow'
+                    and working_tree_changed(path)):
+                stale.append('workflow_revision_only')
+            if current != data['artifacts']:
+                stale.append('artifacts_changed')
+        except INVALID:
+            stale.append('artifact_unavailable_or_changed')
+        return data, path, current, stale
 
     def recommend(self, repo, task_class, pause_seconds, model, long_history, stale=False):
         if repo not in configured_repositories(read_object(self.config)):
@@ -292,23 +305,15 @@ class Checkpoints:
 
     def resume(self, repo, key, pause_seconds, model, long_history):
         try:
-            data, path, entry, stale = self.verify(repo, key)
+            data, _, current, stale = self.verify(repo, key)
         except INVALID:
             return hidden()
-        artifacts = {}
+        artifacts = {} if stale else current
         operation = None
-        try:
-            current = self.artifacts(data, path, entry)
-            if 'operation' in current:
-                op = current['operation']
-                operation = dict(id=op['id'], status=op['status'],
-                                 tool='get_' + op['kind'] + '_result')
-            if current != data['artifacts']:
-                stale.append('artifacts_changed')
-            if not stale:
-                artifacts = current
-        except INVALID:
-            stale.append('artifact_unavailable_or_changed')
+        if 'operation' in current:
+            op = current['operation']
+            operation = dict(id=op['id'], status=op['status'],
+                             tool='get_' + op['kind'] + '_result')
         result = dict(
             status='stale' if stale else 'current', stale=stale, authorized=False,
             checkpoint_id=key, previous_id=data['previous_id'], task_id=data['task_id'],

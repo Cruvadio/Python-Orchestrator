@@ -45,6 +45,7 @@ from orchestrator import (
     safe_worker_path,
     strings,
     tail,
+    working_tree_changed,
 )
 from orchestrator_context import page, relevant, summary
 from orchestrator_index import (
@@ -61,7 +62,7 @@ from orchestrator_stats import proxy_cost, review_state, statistics
 from orchestrator_sessions import Reviewer
 from orchestrator_series import (
     Coordinator, Limits, Operations, SeriesItem, directory, fingerprint,
-    operation, stop_reason,
+    operation, stop_reason, verify_workflow, workflow_plan,
 )
 from orchestrator_summary import payload_size, response
 from orchestrator_checkpoints import Checkpoints, Notes
@@ -252,6 +253,7 @@ class ContextMeter(Middleware):
     def __init__(self, jobs=None):
         self.calls = {}
         self.jobs = jobs
+        self.meter_id = uuid4().hex
 
     async def on_call_tool(self, context, call_next):
         request = context.message
@@ -265,27 +267,31 @@ class ContextMeter(Middleware):
         ))
         row['calls'] += 1
         args = request.arguments or {}
-        row['input_bytes'] += payload_size(args)
+        input_bytes = payload_size(args)
+        row['input_bytes'] += input_bytes
         row['interventions'] += int(name in INTERVENTIONS or (
             name == 'repair_task_graphs' and args.get('authorized') is True
         ))
-        row['detail_reads'] += int(name in DETAIL_READS or (
+        detail = name in DETAIL_READS or (
             name in ('run_series', 'run_workflow', 'get_series_result', 'get_workflow_result')
             and (args.get('cursor') is not None or args.get('compact') is False)
-        ))
+        )
+        row['detail_reads'] += int(detail)
         started = time()
         try:
             answer = await call_next(context)
         except Exception:
             row['errors'] += 1
-            record_call(self.jobs, name, args, None, started, 0, failed=True)
+            record_call(self.jobs, name, args, None, started, 0, failed=True,
+                        meter_id=self.meter_id, input_bytes=input_bytes, detail=detail)
             raise
         size = sum(
             len(getattr(part, 'text', '').encode()) for part in answer.content
         )
         row['text_bytes'] += size
         structured = getattr(answer, 'structured_content', None)
-        record_call(self.jobs, name, args, structured, started, size)
+        record_call(self.jobs, name, args, structured, started, size,
+                    meter_id=self.meter_id, input_bytes=input_bytes, detail=detail)
         if structured is not None:
             row['structured_bytes'] += payload_size(structured)
             if isinstance(structured, dict) and structured.get('over_limit'):
@@ -298,7 +304,7 @@ class ContextMeter(Middleware):
             'calls', 'errors', 'input_bytes', 'text_bytes', 'structured_bytes',
             'interventions', 'detail_reads', 'over_limit',
         )}
-        return dict(tools=rows, totals=totals,
+        return dict(meter_id=self.meter_id, tools=rows, totals=totals,
                     context_bytes=totals['input_bytes'] + totals['text_bytes'])
 
 
@@ -338,10 +344,16 @@ def create_server(config, jobs, *, allow_file_selection=False,
     mcp = FastMCP(
         'Python Orchestrator',
         instructions=(
-            'Delegate scoped local coding changes. Use list_repositories to '
-            'find allowed repositories. Read get_settings for allowed files, '
-            'checks and model defaults. For discovery use analyze_task '
-            'or inspect_task_context for related definitions, imports and tests. '
+            'Prefer direct work for trivial edits. For local checks use '
+            'get_settings(repo=...) to check scope and the working tree. '
+            'Check uncommitted changes directly in the target checkout. '
+            'Use inspect_task_context for related definitions in one call. '
+            'Prefer run_workflow on a pinned revision for trusted local checks. '
+            'Wait by ID with wait_seconds after a timeout. Read compact results '
+            'first, then only necessary cursor pages. Use get_check_diagnostics '
+            'without a model for failures. For handoffs use recommend_checkpoint, '
+            'save_checkpoint if useful and resume_checkpoint to revalidate. '
+            'For delegation use list_repositories and verify get_settings. '
             'For authorized Flash tasks execute_task handles routing, '
             'baseline, work and checks. Automatic writes require explicit '
             'authorization and repository policy. '
@@ -377,9 +389,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'Use prepare_task_batches for mixed scopes in one repository. '
             'Replan dependent or overlapping drafts after applying changes. '
             'Use pre_review_task only for explicitly authorized Pro review. '
-            'Poll get_task_status with the returned ID. When finished, read '
+            'For single tasks use get_task_status only as needed. When finished, read '
             'get_task_result(compact=true) and every get_task_diff page. '
-            'Request full results for diagnostics. get_relevant_diff is '
+            'Use full results only for missing evidence. get_relevant_diff is '
             'only a preview. For authorized '
             'edits use review_task, review the entire patch and criteria, '
             'then apply_task with the reviewed digest and verify locally. '
@@ -397,7 +409,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
     def get_context_usage() -> dict:
         """Process totals, excluding this tool. UTF-8 bytes, not billed tokens.
 
-        Compare snapshots before/after. Structured copies tracked separately.
+        Compare only within one meter_id. Structured copies tracked separately.
         """
         return meter.snapshot()
 
@@ -490,12 +502,20 @@ def create_server(config, jobs, *, allow_file_selection=False,
         }
 
     @mcp.tool
-    def get_settings() -> dict:
-        """Return model and repository defaults without credentials."""
+    def get_settings(repo: str | None = None) -> dict:
+        """Pass repo for local preflight including named workflows and Git state.
+
+        For pending edits use direct checks. Workflows only test a commit.
+        """
         settings = read_object(config)
         models = configured_models(settings)
         repositories = {}
-        for alias, entry in configured_repositories(settings).items():
+        configured = configured_repositories(settings)
+        if repo is not None:
+            if repo not in configured:
+                raise ToolError('Unknown repository')
+            configured = {repo: configured[repo]}
+        for alias, entry in configured.items():
             isolated = entry.get('isolation') is not None
             repositories[alias] = {
                 'automation': automation(settings, entry),
@@ -510,6 +530,24 @@ def create_server(config, jobs, *, allow_file_selection=False,
                     (cloud_allowed(settings, entry)
                      and not m.startswith('ollama/')
                      and (not isolated or m.startswith('proxyapi/'))))],
+            }
+        if repo is not None:
+            entry = configured[repo]
+            path = Path(repositories[repo]['path'])
+            base, tree = repository_tree(path, 'HEAD')
+            dirty = working_tree_changed(path)
+            repositories[repo]['local'] = {
+                'base_ref': base, 'dirty': dirty,
+                'current_checks': ('direct' if dirty or not repositories[repo]['checks']
+                                   else 'run_workflow'),
+                'scope': 'revision_only',
+                'index_files': sorted(
+                    f for f in local_paths(entry, tree)
+                    if f.endswith('.py') and not SENSITIVE_PATH.search(f)),
+                'workflows': {
+                    name: workflow_plan(entry, name)['checks']
+                    for name in entry.get('workflows', {})
+                },
             }
         return {
             'default_model': models[0], 'models': models,
@@ -2212,8 +2250,17 @@ def create_server(config, jobs, *, allow_file_selection=False,
             allowed = set(entry.get('worker_files') or [])
             if any(set(item['files']) - allowed for item in plan['items']):
                 raise ToolError('Series file access changed')
-        elif set(plan['checks']) - entry.get(check_field(entry), {}).keys():
-            raise ToolError('Workflow checks unavailable')
+            checks = entry.get(check_field(entry), {})
+            for item in plan['items']:
+                names = item['checks']
+                if (set(names) - checks.keys()
+                        or check_digest(entry, names) != plan['graphs'][item['id']]['options']['digest']):
+                    raise ToolError('Series checks changed')
+        else:
+            try:
+                verify_workflow(entry, plan)
+            except (KeyError, ValueError) as exc:
+                raise ToolError('Workflow checks unavailable or changed') from exc
         return state
 
     coordinator = None
@@ -2242,12 +2289,22 @@ def create_server(config, jobs, *, allow_file_selection=False,
         state = await ops.start(request_id, request, wait_seconds)
         return response(checked_operation(state['id'], 'series', state), compact)
 
+    async def read_result(key, kind, compact, cursor, wait_seconds):
+        state = checked_operation(key, kind)
+        if wait_seconds:
+            if cursor is not None:
+                raise ToolError('Read the current summary before paging')
+            state = await ops.wait(key, kind, wait_seconds)
+            checked_operation(key, kind, state)
+        return response(state, compact, cursor)
+
     @mcp.tool
-    def get_series_result(series_id: str, compact: bool = True,
-                          cursor: str | None = None) -> dict:
+    async def get_series_result(series_id: str, compact: bool = True,
+                                cursor: str | None = None,
+                                wait_seconds: int = 0) -> dict:
         """Summary by default. Pass cursor for details or compact=false for
         the full journal. Read get_task_graph_diff with graph_id and patch_sha256."""
-        return response(checked_operation(series_id, 'series'), compact, cursor)
+        return await read_result(series_id, 'series', compact, cursor, wait_seconds)
 
     @mcp.tool
     def cancel_series(series_id: str) -> dict:
@@ -2259,8 +2316,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
     async def run_workflow(request_id: str, repo: str, name: str,
                            base_ref: str = 'HEAD', wait_seconds: int = 120,
                            timeout_seconds: int = 600, compact: bool = True) -> dict:
-        """Run registered local checks on a detached checkout without models.
-        Client timeout returns an ID. An identical request never reruns checks."""
+        """Run registered checks on a detached commit, never on local edits.
+        On lost reply reuse the identical request_id and plan. Once the ID is
+        known, wait with get_workflow_result rather than resubmitting."""
         if not 1 <= timeout_seconds <= 86400:
             raise ToolError('Invalid workflow deadline')
         request = dict(kind='workflow', repo=repo, name=name,
@@ -2322,10 +2380,11 @@ def create_server(config, jobs, *, allow_file_selection=False,
         return result
 
     @mcp.tool
-    def get_workflow_result(workflow_id: str, compact: bool = True,
-                            cursor: str | None = None) -> dict:
-        """Read check results. Pass cursor for details or compact=false for all."""
-        return response(checked_operation(workflow_id, 'workflow'), compact, cursor)
+    async def get_workflow_result(workflow_id: str, compact: bool = True,
+                                  cursor: str | None = None,
+                                  wait_seconds: int = 0) -> dict:
+        """Wait up to 3600 seconds without relaunching. Page separately by cursor."""
+        return await read_result(workflow_id, 'workflow', compact, cursor, wait_seconds)
 
     @mcp.tool
     def cancel_workflow(workflow_id: str) -> dict:

@@ -354,6 +354,15 @@ def resolve_base(repo, ref, env):
                f'{ref}^{{commit}}', env=env).decode('ascii').strip()
 
 
+def working_tree_changed(repo):
+    """Conservative preflight. Do not refresh the user's index or expose paths."""
+    return bool(git(
+        repo, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status',
+        '--porcelain=v1', '-z', '--untracked-files=normal',
+        '--ignore-submodules=none', env=run_environment(),
+    ))
+
+
 def repository_tree(repo, ref):
     env = run_environment()
     base = resolve_base(repo, ref, env)

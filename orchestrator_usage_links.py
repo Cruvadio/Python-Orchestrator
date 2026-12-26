@@ -20,6 +20,10 @@ EVENTS = {
     'review_started': 'review', 'repair_started': 'repair',
 }
 TOOLS = {
+    'get_settings': 'preparation', 'list_repositories': 'preparation',
+    'get_task_summary': 'review',
+    'get_task_result': 'review', 'get_relevant_diff': 'review',
+    'get_graph_costs': 'review', 'get_graph_usage': 'review',
     'save_checkpoint': 'preparation', 'resume_checkpoint': 'preparation',
     'get_project_context': 'preparation', 'recommend_checkpoint': 'preparation',
     'analyze_task': 'preparation', 'inspect_code': 'preparation',
@@ -35,6 +39,16 @@ TOOLS = {
     'repair_task_graphs': 'repair', 'retry_task': 'repair',
     'retry_graph_node': 'repair',
 }
+for phase, names in {
+    'preparation': ('get_test_cases', 'index_repository', 'find_symbol', 'prepare_task_batches',
+                    'route_task', 'get_task_lessons', 'get_review_session', 'reset_review_session'),
+    'execution': ('submit_task', 'apply_task', 'commit_task', 'cleanup_task', 'cancel_task',
+                  'cancel_task_graph', 'cancel_series', 'cancel_workflow'),
+    'review': ('set_task_learning', 'run_test_review', 'pre_review_task', 'verify_test_review',
+               'audit_test_batch', 'reject_task', 'get_statistics', 'list_tasks',
+               'confirm_graph_counterexample', 'record_graph_regression', 'decide_graph_node'),
+}.items():
+    TOOLS.update(dict.fromkeys(names, phase))
 ID = re.compile(r'[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 BAD = (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
@@ -47,7 +61,8 @@ def sibling(jobs, suffix):
     return jobs.with_name(jobs.name + '-' + suffix)
 
 
-def record_call(jobs, name, args, result, started, size, failed=False):
+def record_call(jobs, name, args, result, started, size, failed=False, *,
+                meter_id=None, input_bytes=None, detail=False):
     """Write one small local receipt per call. Never persist free-form fields."""
     if jobs is None:
         return
@@ -58,6 +73,7 @@ def record_call(jobs, name, args, result, started, size, failed=False):
 
     receipt = dict(
         id=uuid4().hex, started=started, ended=time(), text_bytes=size,
+        meter_id=meter_id, input_bytes=input_bytes, detail=detail,
         tool=name if name in TOOLS else 'other', failed=failed,
         thread=safe_id(os.getenv('CODEX_THREAD_ID')),
         turn=safe_id(os.getenv('CODEX_TURN_ID')),
@@ -74,8 +90,60 @@ def record_call(jobs, name, args, result, started, size, failed=False):
         return
 
 
+def exchange_delta(before, after, receipts=()):
+    """Compare isolated readings. Only pass receipts selected for this interval."""
+    fields = ('calls', 'errors', 'detail_reads', 'input_bytes', 'text_bytes')
+    if before.get('meter_id') and before['meter_id'] == after.get('meter_id'):
+        values = {k: after['totals'][k] - before['totals'][k] for k in fields}
+        if min(values.values()) >= 0:
+            return {**values, 'gap': False, 'source': 'meter',
+                    'context_bytes': values['input_bytes'] + values['text_bytes']}
+    # Missing calls cannot be ruled out after a restart. Never report the
+    # recovered subtotal as a complete delta or add it to the process totals.
+    seen = {}
+    for row in receipts:
+        key = safe_id(row.get('id'))
+        if not key or seen.setdefault(key, row) != row:
+            raise ValueError('Invalid or conflicting call receipt')
+    known = list(seen.values())
+    subtotal = {'calls': len(known)}
+    for key in ('text_bytes', 'input_bytes'):
+        counts = [row.get(key) for row in known]
+        if counts and all(type(n) is int and n >= 0 for n in counts):
+            subtotal[key] = sum(counts)
+    if known and all(type(row.get('detail')) is bool for row in known):
+        subtotal['detail_reads'] = sum(row['detail'] for row in known)
+    return {'gap': True, 'source': 'receipts', 'context_bytes': None,
+            'recovered': subtotal}
+
+
 def read(path):
     return json.loads(path.read_bytes())
+
+
+class Ledger:
+    """Keep the same receipt snapshot across all selections of one report."""
+
+    def __init__(self, jobs):
+        self.root = Path(jobs)
+        self.files = {}
+        self.data = {}
+
+    def paths(self, folder, pattern):
+        key = folder, pattern
+        if key not in self.files:
+            self.files[key] = sorted(folder.glob(pattern))
+        return self.files[key]
+
+    def read(self, path):
+        if path not in self.data:
+            try:
+                self.data[path] = read(path)
+            except BAD:
+                self.data[path] = None
+        if not isinstance(self.data[path], dict):
+            raise ValueError('Invalid receipt')
+        return self.data[path]
 
 
 def number(value):
@@ -103,9 +171,9 @@ def operation(state, jobs):
             continue
         graphs.append(key)
         tasks.update(graph.get('tasks', []))
-        folder = sibling(jobs, 'graphs') / key / 'review-usage'
-        for path in sorted(folder.glob('*.json')):
-            receipt = read(path)
+        folder = sibling(jobs.root, 'graphs') / key / 'review-usage'
+        for path in jobs.paths(folder, '*.json'):
+            receipt = jobs.read(path)
             usage = {k: v for k, v in tokens(receipt).items() if k in receipt}
             if reviews.setdefault(path.stem, usage) != usage:
                 raise ValueError('Conflicting review')
@@ -117,8 +185,19 @@ def operation(state, jobs):
     if type(attempts) is not int or attempts < 0:
         raise ValueError('Invalid attempt count')
     review_credits = round(sum(codex_credits(v) for v in reviews.values()), 8)
+    last = state['events'][-1] if state['events'] else {}
+    accepted = costs.get('completed')
+    proof = costs.get('graphs', [])
+    if (type(accepted) is not int or not graphs or len(proof) != len(graphs)
+            or len(set(graphs)) != len(graphs)
+            or {g['graph_id'] for g in proof} != set(graphs)
+            or any(type(g['accepted']) is not bool for g in proof)
+            or sum(g['accepted'] for g in proof) != accepted
+            or costs.get('cost_incomplete') is not False):
+        accepted = None
     return dict(
         id=state['id'], kind='workflow' if workflow else 'series',
+        finished_at=at if last.get('event') == 'finished' else None, accepted=accepted,
         graphs=graphs, tasks=sorted(tasks), reviews=reviews, attempts=attempts,
         review_turns=len(reviews), review_credits=review_credits,
         proxy_rub=number(rub) if rub is not None else None,
@@ -134,7 +213,8 @@ def operation(state, jobs):
     )
 
 
-def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, filtered):
+def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, filtered,
+                    *, known_turns):
     """Bind by exact identifiers only. Receipts are a separate audit ledger."""
     selected = {(r['thread'], r['turn']): r for r in rows}
     explicit, call_map = {}, {}
@@ -166,38 +246,42 @@ def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, f
         issues.append(dict(thread=None, start=start.isoformat(), end=end.isoformat(),
                            reason=reason))
 
-    if not filtered and any(key not in selected and key[0] not in blocked for key in explicit):
+    if not filtered and any(key not in known_turns and key[0] not in blocked for key in explicit):
         problem('missing_bound_turn')
     low, high = start.timestamp(), end.timestamp()
     states, references, calls, hints = {}, {}, {}, {}
+    outside = set()
     if jobs:
-        jobs = Path(jobs)
-        for path in sorted(sibling(jobs, 'series').glob('*/status.json')):
+        if not isinstance(jobs, Ledger):
+            jobs = Ledger(jobs)
+        for path in jobs.paths(sibling(jobs.root, 'series'), '*/status.json'):
             try:
-                state = read(path)
+                state = jobs.read(path)
                 sid = state['id']
                 if not safe_id(sid) or sid != path.parent.name:
                     raise ValueError()
-                states[sid] = state
                 for graph in state['graphs'].values():
                     for ref in [graph.get('graph_id'), *graph.get('tasks', [])]:
                         if ref:
                             references[ref] = sid
+                states[sid] = state
             except BAD:
                 problem('invalid_series')
-        for path in sorted(sibling(jobs, 'usage').glob('*.json')):
+        for path in jobs.paths(sibling(jobs.root, 'usage'), '*.json'):
             try:
-                data = read(path)
+                data = jobs.read(path)
                 cid = data['id']
                 if not safe_id(cid) or cid != path.stem:
                     raise ValueError()
                 if not low <= number(data['started']) < high:
+                    outside.add(cid)
                     continue
                 number(data['ended'] - data['started'])
                 number(data['text_bytes'])
                 recorded = (data.get('thread'), data.get('turn'))
                 key = call_map.get(cid, recorded)
-                if any(value and value != wanted for value, wanted in zip(recorded, key)):
+                if any(value and value != wanted
+                       for value, wanted in zip(recorded, key, strict=True)):
                     problem('mcp_binding_conflict')
                     continue
                 if key[0] in blocked or (thread and key[0] != thread):
@@ -207,7 +291,16 @@ def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, f
                     continue
                 sid = (data.get('series') or references.get(data.get('graph'))
                        or references.get(data.get('task')))
-                phase = TOOLS.get(data.get('tool'), 'unknown')
+                if sid is not None and not safe_id(sid):
+                    raise ValueError()
+                tool = data.get('tool') if data.get('tool') in TOOLS else 'other'
+                phase = TOOLS.get(tool, 'unknown')
+                size = data.get('input_bytes')
+                if size is not None and (type(size) is not int or size < 0):
+                    raise ValueError()
+                detail = data.get('detail')
+                if detail is not None and type(detail) is not bool:
+                    raise ValueError()
                 if row:
                     row['calls'] += 1
                     hints.setdefault(key, set()).add(phase)
@@ -219,6 +312,7 @@ def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, f
                             row['series'] = sid
                     sid = sid or row['series']
                 calls[cid] = dict(series=sid, linked=bool(row), thread=key[0], turn=key[1],
+                                  tool=tool, input_bytes=size, detail=detail,
                                   started=data['started'], ended=data['ended'],
                                   failed=bool(data.get('failed')),
                                   text_bytes=data['text_bytes'],
@@ -226,7 +320,8 @@ def link_operations(jobs, bindings, rows, start, end, issues, blocked, thread, f
             except BAD:
                 problem('invalid_mcp_receipt')
 
-    if any(key in selected and cid not in calls for cid, key in call_map.items()):
+    if any(key in selected and cid not in calls and cid not in outside
+           for cid, key in call_map.items()):
         problem('missing_mcp_receipt')
     linked = {r['series'] for r in rows if r['series']}
     linked.update(c['series'] for c in calls.values() if c['series'])

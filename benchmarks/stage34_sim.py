@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 from uuid import uuid4
@@ -144,7 +145,7 @@ def command(repo, *args):
     return git(repo, '-c', 'core.autocrlf=false', *args, env=run_environment())
 
 
-def seed(root):
+def seed(root, *, hidden=False):
     repo = root / 'base'
     repo.mkdir()
     for name in names(10):
@@ -152,8 +153,9 @@ def seed(root):
         sub.mkdir()
         for file, text in FILES.items():
             (sub / file).write_bytes(text.encode())
-        (sub / 'orders_checks.py').write_bytes(CHECKS)
-        (sub / 'regression.py').write_bytes(EXTRA)
+        if not hidden:
+            (sub / 'orders_checks.py').write_bytes(CHECKS)
+            (sub / 'regression.py').write_bytes(EXTRA)
     command(repo, 'init', '-q')
     command(repo, 'add', '.')
     git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
@@ -201,11 +203,18 @@ def audit(path, repo, name, solution):
             if isinstance(node, ast.ImportFrom):
                 review &= node.module in ('decimal', 'collections', 'amounts', 'duplicates')
     codes = []
-    for args in (['orders_checks.py', '--all'], ['regression.py']):
-        proc = subprocess.run([sys.executable, '-B', '-E', '-s', *args], cwd=sub,
-                              env=run_environment(), capture_output=True, timeout=30)
-        codes.append(proc.returncode)
-        (path / f'{name}-{args[0]}.log').write_bytes(proc.stdout + proc.stderr)
+    # Check only the submitted modules, with independent tests outside both workspaces.
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        for file in FILES:
+            shutil.copyfile(sub / file, work / file)
+        (work / 'orders_checks.py').write_bytes(CHECKS)
+        (work / 'regression.py').write_bytes(EXTRA)
+        for args in (['orders_checks.py', '--all'], ['regression.py']):
+            proc = subprocess.run([sys.executable, '-B', '-E', '-s', *args], cwd=work,
+                                  env=run_environment(), capture_output=True, timeout=30)
+            codes.append(proc.returncode)
+            (path / f'{name}-{args[0]}.log').write_bytes(proc.stdout + proc.stderr)
     ok = review and codes == [0, 0]
     return dict(patch_sha256=sha256(diff).hexdigest(), exit_codes=codes, full_diff=bool(diff),
                 file_scope=scope, review_passed=review, independent_tests=codes[0] == 0,
@@ -322,12 +331,13 @@ async def through_mcp(folder, repo, tasks):
                                                mcp=meter, polls=0, series_id=sid)
 
 
-async def run_side(root, folder, count, route, plan, index, offset):
+async def run_side(root, folder, count, route, plan, index, offset, *, prepared=False):
     start = perf_counter()
     tasks = names(count)
     path = folder / route
     repo = path / 'repo'
-    shutil.copytree(root / 'base', repo)
+    if not prepared:
+        shutil.copytree(root / 'base', repo)
     base = command(repo, 'rev-parse', 'HEAD').decode().strip()
     if base != plan['base_ref'] or command(repo, 'status', '--porcelain'):
         raise ValueError('Fixture is not clean')
@@ -390,7 +400,7 @@ async def pair(root, spec, count, index):
     return state
 
 
-def mechanisms(root):
+def mechanisms(root, *, keep_inputs=False):
     """Isolate one change per replay. Never add their percentages to a pair."""
     # The same sealed local command result can be read incrementally or once.
     data = b'order-1,123\n'
@@ -401,7 +411,8 @@ def mechanisms(root):
         states = ['queued', 'running', 'running', 'running', 'completed']
         reads = states[-1:] if coordinated else states
         return dict(exit_code=p.returncode, artifact=sha256(p.stdout).hexdigest(),
-                    reads=len(reads), repeated_polls=sum(x == y for x, y in zip(reads, reads[1:])))
+                    reads=len(reads), repeated_polls=sum(
+                        x == y for x, y in zip(reads[:-1], reads[1:], strict=True)))
     a, b = wait_result(False), wait_result(True)
     waiting = dict(ok=a['artifact'] == b['artifact'] == sha256(data).hexdigest()
                    and a['exit_code'] == b['exit_code'] == 0,
@@ -444,6 +455,9 @@ def mechanisms(root):
         pairs.append({'repo': 'orders', 'task_class': 'import', 'long_history': True,
                       'pause_seconds': pause, 'continue': dict(common, turns=direct),
                       'resume': dict(common, turns=save+fresh)})
+    if keep_inputs:
+        write_json(handoff / 'pairs.json', dict(pairs=pairs))
+        write_json(root / 'exchange.json', dict(state=state, compact=compact, page=page, full=full))
     compared = stage32.compare(Reader.load(handoff / 'sessions'), pairs)
     resume = dict(ok=not any(p['issues'] for p in compared['pairs']), groups=compared['groups'])
     diagnostic = stage33.compare()

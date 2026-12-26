@@ -209,6 +209,16 @@ class SeriesTest(SeriesFixture):
         self.assertFalse((runner.folder / 'cancel.requested').exists())
         self.worker.assert_not_called()
 
+    async def test_series_checks_revalidated_when_command_changes(self):
+        runner = await self.queue()
+        self.entry['container_checks']['unit'] = ['python', 'other.py']
+        write_json(self.config, self.settings)
+        async with self.client:
+            denial = await self.client.call_tool(
+                'get_series_result', dict(series_id=runner.key), raise_on_error=False)
+            self.assertTrue(denial.is_error)
+        self.worker.assert_not_called()
+
     async def test_mismatched_task_charges_stop_before_review(self):
         def incorrect(argv, **kwargs):
             job = self.fake_job(argv, **kwargs)

@@ -105,6 +105,11 @@ def parse_log(text):
             if line.startswith('FAILED'):
                 issues.add('failure_footer')
             continue
+        if re.match(r'^(?:=+\s*)?no tests ran in \d+(?:\.\d+)?s(?:\s|=|$)', line):
+            formats.add('pytest')
+            issues.add('no_tests')
+            terminal = True
+            continue
         if PY_END.match(line):
             formats.add('pytest')
             terminal = True

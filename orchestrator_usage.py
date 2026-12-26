@@ -73,6 +73,42 @@ def operation_tag(data):
     return 'unknown'
 
 
+READ = re.compile(
+    r'\b(?:Get-Content|Select-String|rg|cat|grep|head|tail|sed)\b',
+    re.IGNORECASE,
+)
+
+
+def activity(data):
+    """Keep only flags for known tools. Arguments never leave this function."""
+    name = data.get('name')
+    if not isinstance(name, str):
+        return set()
+    body = data.get('input') or data.get('arguments') or ''
+    body = body if isinstance(body, str) else ''
+    names = {name.split('__')[-1]}
+    if name == 'exec':
+        names.update(re.findall(
+            r'\btools\.(?:mcp__python_orchestrator__)?(\w+)\s*\(', body))
+    flags = set()
+    if names & {'inspect_code', 'inspect_task_context', 'get_project_context',
+                'read_file', 'search_files'} or (
+            'exec_command' in names and READ.search(body)):
+        flags.add('read')
+    if names & {'get_series_result', 'get_workflow_result', 'get_task_status', 'get_task_graph'}:
+        flags.add('poll')
+    if 'get_check_diagnostics' in names:
+        flags.add('diagnostics')
+    if 'resume_checkpoint' in names:
+        flags.add('resume')
+    if names & {'get_workflow_result', 'get_series_result', 'get_task_result', 'get_task_graph',
+                'run_series', 'run_workflow'} and re.search(
+                    r"""['"]?\bcompact['"]?\s*:\s*false\b|['"]?\bdetail['"]?\s*:\s*['"]full['"]""",
+                    body):
+        flags.add('full')
+    return flags
+
+
 @dataclass
 class Sample:
     at: datetime
@@ -81,6 +117,7 @@ class Sample:
     response: str | None = None
     wait: bool = False
     repeated: bool = False
+    flags: frozenset = frozenset()
 
 
 @dataclass
@@ -99,6 +136,8 @@ class Turn:
     primary_seen: bool = False
     last_wait: bool = False
     pending_wait: bool = False
+    pending_flags: set = field(default_factory=set)
+    last_read: bool = False
     models: set = field(default_factory=set)
     efforts: set = field(default_factory=set)
 
@@ -211,6 +250,7 @@ class Reader:
                 elif kind == 'response_item' and active and data.get(
                         'type') in ('function_call', 'custom_tool_call'):
                     active.pending_wait |= operation_tag(data) == 'waiting'
+                    active.pending_flags.update(activity(data))
                 elif kind == 'token_usage_record':
                     if data.get('thread_id') != thread:
                         if active:
@@ -260,9 +300,15 @@ class Reader:
                 owner.issues.add('conflicting_response')
                 turn.issues.add('conflicting_response')
             return
-        item = Sample(at, usage, model, key, turn.pending_wait,
-                      turn.pending_wait and turn.last_wait)
-        turn.last_wait, turn.pending_wait = turn.pending_wait, False
+        if turn.last_read and 'read' in turn.pending_flags:
+            turn.pending_flags.add('consecutive_reads')
+        waiting = turn.pending_wait or 'poll' in turn.pending_flags
+        item = Sample(at, usage, model, key, waiting,
+                      waiting and turn.last_wait,
+                      frozenset(turn.pending_flags))
+        turn.last_read = 'read' in turn.pending_flags
+        turn.pending_flags.clear()
+        turn.last_wait, turn.pending_wait = waiting, False
         turn.records.append(item)
         self.seen[key] = (turn, item)
 
@@ -369,7 +415,8 @@ class Reader:
             ))
         rows.sort(key=lambda r: (-r['credits'], r['thread'], r['turn']))
         operations = link_operations(jobs, bindings, rows, start, end, issues,
-                                     blocked, thread, bool(project or thread or model or kind))
+                                     blocked, thread, bool(project or thread or model or kind),
+                                     known_turns=self.turns)
         return dict(version=VERSION, start=start.isoformat(), end=end.isoformat(),
                     totals=totals(selected), turns=rows,
                     by_kind={k: totals(v) for k, v in sorted(by_kind.items())},
@@ -378,16 +425,20 @@ class Reader:
                     issues=issues, operations=operations)
 
 
-def export(report):
-    """Replace local identifiers, paths and arbitrary metadata with report-local aliases."""
-    names = defaultdict(dict)
+class Aliases:
+    def __init__(self):
+        self.names = defaultdict(dict)
 
-    def alias(field, value):
+    def __call__(self, field, value):
         if not value:
             return None
-        values = names[field]
+        values = self.names[field]
         return values.setdefault(value, f'{field}-{len(values) + 1}')
 
+
+def export(report, alias=None):
+    """Replace local identifiers, paths and arbitrary metadata with report-local aliases."""
+    alias = alias or Aliases()
     # Every remaining string comes from fixed categories, reasons or ISO timestamps.
     result = {k: report[k] for k in ('version', 'start', 'end', 'totals',
                                     'by_kind', 'complete')}
@@ -401,6 +452,8 @@ def export(report):
     ]
     result['issues'] = [dict(row, thread=alias('thread', row.get('thread')))
                         for row in report['issues']]
+    if 'operations' not in report:
+        return result
     ops = report['operations']
     result['operations'] = {
         'summary': ops['summary'],

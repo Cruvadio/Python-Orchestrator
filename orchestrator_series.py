@@ -21,6 +21,7 @@ from orchestrator import (
 )
 from orchestrator_graph import integrate
 from orchestrator_graph_costs import costs
+from orchestrator_diagnostics import check_summary
 from orchestrator_isolation import DockerIsolation
 from orchestrator_summary import graph_findings
 
@@ -123,6 +124,13 @@ def workflow_plan(entry, name):
     return dict(checks=names, digest=check_digest(entry, names))
 
 
+def verify_workflow(entry, plan):
+    """A workflow name can be reassigned even when all old checks still exist."""
+    current = workflow_plan(entry, plan['name'])
+    if current['checks'] != plan['checks'] or current['digest'] != plan['digest']:
+        raise ValueError('Workflow checks changed')
+
+
 def launch(config, jobs, key):
     folder = directory(jobs, key)
     args = [sys.executable, '-m', 'orchestrator_mcp', '--config',
@@ -176,6 +184,8 @@ class Operations:
                 self.write(folder / 'status.json', state)
             state = operation(self.jobs, key)
             if state['status'] in ('queued', 'running'):
+                if fingerprint(read_object(self.config)) != plan['config_hash']:
+                    raise ValueError('Configuration changed. Read operation by ID.')
                 # Recover only on an explicit, identical request. A live
                 # owner holds this lock for its whole lifetime.
                 try:
@@ -220,9 +230,15 @@ class Operations:
         if not 0 <= wait_seconds <= 3600:
             raise ValueError('Invalid client wait')
         key = await asyncio.to_thread(self.submit, request_id, request)
+        return await self.wait(key, request['kind'], wait_seconds)
+
+    async def wait(self, key, kind, wait_seconds):
+        """Bounded read-only wait, including after client reconnection."""
+        if not 0 <= wait_seconds <= 3600:
+            raise ValueError('Invalid client wait')
         until = monotonic() + wait_seconds
         while True:
-            result = operation(self.jobs, key)
+            result = operation(self.jobs, key, kind)
             if result['status'] not in ('queued', 'running'):
                 return result
             if monotonic() >= until:
@@ -299,6 +315,18 @@ class Coordinator:
             self.folder, checks, timeout(settings, 'check_timeout_seconds', 120),
             run_environment(), self.stopped, isolation,
         )
+        # A registered command can legitimately be silent. Reject explicit
+        # evidence of an empty suite or a damaged log even with exit code 0.
+        for index, row in enumerate(results, 1):
+            if row['status'] != 'passed':
+                continue
+            diagnostic = await asyncio.to_thread(
+                check_summary, self.folder, row, f'check-baseline-{index}.log',
+            )
+            blockers = {'no_tests', 'truncated', 'log_changed', 'failure_footer',
+                        'log_unavailable', 'unverified_log'} & set(diagnostic['issues'])
+            if blockers:
+                row.update(status='failed', issues=sorted(blockers))
         self.state.update(checks=results,
                           wait_seconds=round(monotonic() - start, 3))
         if self.stopped():

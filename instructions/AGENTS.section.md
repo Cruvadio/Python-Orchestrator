@@ -1,0 +1,5 @@
+## Automatic coding delegation through python-orchestrator
+
+For coding requests, consider direct work, local tools and delegation even when the user does not mention the orchestrator. Use the `python-orchestrator-delegation` skill for applicable checks, context, handoffs and bounded implementation tasks. Follow explicit user choices and project restrictions. Keep architecture, investigation of unknown causes, security, authentication, permissions, production, deployments, sensitive data, large changes and final review with Codex. For mixed requests, consider only independent bounded implementation tasks.
+
+Keep work with Codex if the skill, required tool, scope, authorization or checks are missing or unclear. Never transmit secrets, private data outside the authorized scope or raw logs. A recommendation grants no permission. Require provider authorization for execution and separate authorization for CLI review. Respect prohibitions on paid runs and cloud use. Review the entire patch and verify in the target checkout. Preserve existing rules for changes, commits, external sharing and deployment.
