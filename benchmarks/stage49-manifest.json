@@ -1,0 +1,704 @@
+{
+  "protocol": "autonomy-50-v1",
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17",
+  "profile": {
+    "version": "mission-1",
+    "model": "proxyapi/deepseek/deepseek-v4.1-flash-1214",
+    "max_input": 32000,
+    "max_output": 8192,
+    "effort": "none",
+    "attempts": 3,
+    "repairs": 3,
+    "graph_calls": 15,
+    "graph_rub": 10,
+    "review": "independent",
+    "self_review": true,
+    "planning": "linked",
+    "return_to_codex": false,
+    "review_repair": false
+  },
+  "visible": [
+    "python",
+    "-B",
+    "visible.py"
+  ],
+  "development": [
+    "dev-triple",
+    "dev-separator"
+  ],
+  "pairs": [
+    {
+      "id": "pilot",
+      "order": "DE",
+      "ids": [
+        "pilot-wrap",
+        "pilot-depth",
+        "pilot-roman"
+      ]
+    },
+    {
+      "id": "main-1",
+      "order": "DE",
+      "ids": [
+        "leap",
+        "prefix",
+        "delta",
+        "directions",
+        "gcd",
+        "palindrome",
+        "intersection",
+        "checksum",
+        "escape",
+        "unique"
+      ]
+    },
+    {
+      "id": "main-2",
+      "order": "ED",
+      "ids": [
+        "percentile",
+        "floor-root",
+        "runs",
+        "path-map",
+        "negative",
+        "clamp",
+        "extension",
+        "duration",
+        "histogram",
+        "chunks"
+      ]
+    },
+    {
+      "id": "main-3",
+      "order": "DE",
+      "ids": [
+        "windows",
+        "transpose",
+        "csv",
+        "squares",
+        "render",
+        "factorial",
+        "cartesian",
+        "overlap",
+        "rotate",
+        "nearest"
+      ]
+    }
+  ],
+  "tasks": {
+    "dev-triple": {
+      "id": "dev-triple",
+      "kind": "small_fix",
+      "result": "Triple an integer.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "16b3f1f6b4789b7b24503cde6572556716ee87ab2a20d0abed19efa88f59d517",
+      "checks": "8d768036ab0c390c5538ae7a192a34e9342151396f305d8be054ae1623194516",
+      "acceptance": "eddc4cb0a75b341818392e5ee5cabd3e6e15cd19ca0163ab7008d705bc5bacb3",
+      "calibration": "eb40eb004126c24a17c0a1fd88a2ca48743fb65774768e842363aa6f61231d91"
+    },
+    "dev-separator": {
+      "id": "dev-separator",
+      "kind": "integration",
+      "result": "helper.solve returns trimmed input. solution.solve wraps trimmed input in brackets.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "33af1345098181a1034e0effe9ef1621eaad615dc92693d9de726f2c3b446d4f",
+      "checks": "38042e079c14b501152405d6961c3503ef060cae9f623232053cda26cebd097d",
+      "acceptance": "04da96ebea803d6b7d1e1a2ac62d054b65b3e84a1581f43b10506ac0381e73a8",
+      "calibration": "d0977f3d0d515586320a33ffc5d1faf5d4bac00ea361bcfbc1913082ad233998"
+    },
+    "pilot-wrap": {
+      "id": "pilot-wrap",
+      "kind": "small_fix",
+      "result": "Return angle in [-180,180) for integer degrees.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "509f273a72004c8935edac5086664adfcbb8353881567caee5529d058a0c2aa7",
+      "checks": "e906deb7bbb7e5b5239cb425e107373cef78b09176ff9910daa821e628c74458",
+      "acceptance": "e08008a7f431a001c6a45e9d6ea9e577ed6eddd0d64d637697da4588458aa94c",
+      "calibration": "e9099dcf3d4149cab244eb9f25dae4f1a42db86f7486f57dc36a8cab3fb6c92d"
+    },
+    "pilot-depth": {
+      "id": "pilot-depth",
+      "kind": "transform",
+      "result": "Return maximum nesting of balanced parentheses, ignoring letters.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "1dc67244f598801b2c5b6010ce021a24d3fdac85e441de6b736ad7157b675e27",
+      "checks": "5b889189bf40c09ceb81a0d04fd66edb622dbb08d58cea84f277b49ec483cc12",
+      "acceptance": "c2b201298dd0e5d2aae93cec4e82c8f86173e55302c3b3622b0f2430b5ff29d8",
+      "calibration": "d6638520d908b309db957a8e03ff7bbab8713db1bafdae78858cdc110c8d0382"
+    },
+    "pilot-roman": {
+      "id": "pilot-roman",
+      "kind": "integration",
+      "result": "helper.solve maps one Roman digit I,V,X to its value. solution.solve sums digits subtracting each smaller digit before a larger one.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "a59d140c15d6f08f36a2a7c626055b1e1d806e18de2e4134c0d3469e8ac7901e",
+      "checks": "bec0c0406492f07191dd369652f1480c8a014b3b322d984a287a1e6908737845",
+      "acceptance": "0c2cbe8330735fb4ad300ae3a6ad2594705d37ba35dfddf322f2a1ebd6c29742",
+      "calibration": "78288dc7bf80419b429f4a42906544cfaf502b38fe03a9cab6242827adee8990"
+    },
+    "leap": {
+      "id": "leap",
+      "kind": "small_fix",
+      "result": "Gregorian leap year predicate for positive years.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "45953dfcdd294dde7d58651bfd0c46d8dc3edeab4f8b6273c438281915a27b34",
+      "checks": "770ffea0d1f8508a41131826bde0d0530544d35220b1440d1b3c6d217bbe60f4",
+      "acceptance": "4ef8e0afaa5182aa5953351a01c9db4434e6363d01bfa3cf6aa26e0296d6e2cf",
+      "calibration": "9e98ddf7e80ef9c2f0a47d031770b3fe01c8b4445344b0c31dc8cae229c41417"
+    },
+    "percentile": {
+      "id": "percentile",
+      "kind": "small_fix",
+      "result": "Return median of nonempty numbers without changing input.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "b5e31ece0fc640d1c4fffb47f16a239b4348ca2d122f8be213858ba2ff17bbb4",
+      "checks": "5059ec6d91810ae92c5b9c65952d985d0817e9c49ce7454f0c7f252706d6817a",
+      "acceptance": "2702e402d91a2a492894434a639bfe9c693cfe673999172c196a4e54e2aa10b9",
+      "calibration": "17a8dfffdc05efdd490fb120f3205d30cd6585346403f3be585caf732a478e5b"
+    },
+    "windows": {
+      "id": "windows",
+      "kind": "small_fix",
+      "result": "All overlapping length-three slices of a string in input order.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "61472543849df4e99d0cf242257b9a42ab9b7a24d08a269835a9dc4257c86d99",
+      "checks": "07934325219e456e762e398884ca0be8f76e2f9eb14bc3b2c754728e4a8961c6",
+      "acceptance": "756e7029671d436676541fa88370f098215e6800db20bcc0ba89c3ffd41fd16e",
+      "calibration": "5eafb8a08c8d5e9a40dcbb22fa07ccbfe4881e7c6769fd327d1d6641a80d9be9"
+    },
+    "prefix": {
+      "id": "prefix",
+      "kind": "small_fix",
+      "result": "Remove exactly one leading literal tmp- prefix, preserve remaining characters.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "95b5a47120db553affa0d8e1e0145deebf150d838b71f777d203a084419704f8",
+      "checks": "2f62b7847fd11dcb9bbd2dfc98206c4bd3246fd0b3fd742abeec28a02edd7827",
+      "acceptance": "358094c9836171a94c5d67876dc807f6d43d4670933f7bde6e86f485fddf276a",
+      "calibration": "431211a1d12395ead88dbbb1dac9a539153a3393125ca408e72c759a0620e5ad"
+    },
+    "floor-root": {
+      "id": "floor-root",
+      "kind": "small_fix",
+      "result": "Exact integer square root of any nonnegative integer.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "8b5b86250e29e3754dfe0b8f28185924fc281e93b7737ec1bad24de34d931ffb",
+      "checks": "63cd36cdb52dde71b6334c3b7b3e5f7e2ca5d574862f8f34f7ac0abb2bd3d11b",
+      "acceptance": "d53da561e20140bb40739c1051bb1670cd93fa7acaf8a90253412b41fa387662",
+      "calibration": "92a7cbbb87f844b2547ba585c0627573e086930a2db19473d264595ca7ab3d7f"
+    },
+    "runs": {
+      "id": "runs",
+      "kind": "transform",
+      "result": "Run-length encode consecutive letters as a list of (letter,count).",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "0b3891577af8fab039d13587e969ae77e55d3dcfc7cb63f8ba2ab3ee4205bfa8",
+      "checks": "15a41cd52bce56aa0ac00047b36d420bd5badd70643a185668f54cd0131355d2",
+      "acceptance": "acfdf08efcc399e808c2f93a2c5d6845111d94fae7e5f63adce6438fa9666163",
+      "calibration": "9f12507bf5159fbee96db46123d8000d1bef65c43335344bc41c05743799d896"
+    },
+    "transpose": {
+      "id": "transpose",
+      "kind": "transform",
+      "result": "Transpose ragged lists into lists, padding missing cells with None.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "287152d510ea0dbbbc30cc50335270b7ef593347ae79ba8d549eb9a4f2160fd7",
+      "checks": "f0f404a311b1586b4508431e2b6d58cef33f06225746db67d672a32980a01ca7",
+      "acceptance": "ccbc386023e6d13ef9d8380a713ef4286e4a17b21a5307517aa7b0ebd40d80c5",
+      "calibration": "b159b5ea813761507f7c3a92a89de436d5b236e567cf4631d00a1fa3a3a0cc6b"
+    },
+    "delta": {
+      "id": "delta",
+      "kind": "transform",
+      "result": "Decode a list of signed deltas to cumulative totals, resetting at None without emitting that marker.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "75a76e0942bf1ade17d8220aa04c099f43e4bade3f5ac9719bfdacd02a3c1b32",
+      "checks": "7b90208d93ff057d3470a05de128376b7d8e4e141bef0fd7032dab8c16a6777e",
+      "acceptance": "6893eae2c295723a46329ae763ec10e1f4c680f332fa1fc43d15f7bb8ffdac7c",
+      "calibration": "9a428f7481e842c36e0ff364cb125590251267113edf3bb39144de6679f53e96"
+    },
+    "path-map": {
+      "id": "path-map",
+      "kind": "transform",
+      "result": "Flatten nested dictionaries to a dict of tuple paths to leaves, omitting empty dictionaries.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "dfca60456e9f92e4c0b566b6ebde9d695090e9fa8060196e9cd9b73fe22ae717",
+      "checks": "30816d23a065fb73882e3a6a942eb9fc49ed700622baf644098585a199b361c5",
+      "acceptance": "029c5d4094737ece469726264c1d4c2018ffeb881aa19f19b4554ed7b9a24a3d",
+      "calibration": "5475bd7de6c2103b8c3ee6a562c384e433a4de9a9646b23a2c667ea207113389"
+    },
+    "csv": {
+      "id": "csv",
+      "kind": "transform",
+      "result": "Parse one comma-separated CSV record including quoted commas and escaped double quotes using standard CSV rules.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "a96db34e5413dd5dec53b8a6edb41949bf4e0f34df80887fbe8b0e19468fbbad",
+      "checks": "340867e58bc83b7cf52304887d77ea639612ea319fec90883077aef65ae1ae40",
+      "acceptance": "bb286965de7117201c447b2026712d77770222878959dcd1107e6884cdad6a92",
+      "calibration": "8810176109cbe3d3a595471c23ff33443424912ddca56a20d610f1c338aa87ef"
+    },
+    "squares": {
+      "id": "squares",
+      "kind": "refactor",
+      "result": "Replace the loop with one list comprehension for squares of nonnegative values. Preserve interface and order.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "97eeed7c56e51decd0d75acef1c465f2dc2cc2a42c936e1c50d1f3feaf296b9e",
+      "checks": "d3f59f3ab37f7ca997f17f75a93e8ea6e4c77152748d18c046a651daf2f0b172",
+      "acceptance": "1d8ff522ee2315ac2ba0ed3f6a23dc1c4af73eb5db109588c300b5791ab2046c",
+      "calibration": "6df36e89a89c24db95d1179b8889980bac28683331bd23c07bab70781b05d35f"
+    },
+    "directions": {
+      "id": "directions",
+      "kind": "refactor",
+      "result": "Replace branching by a dictionary lookup for compass deltas with fallback (0,0).",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "f4b0219156e64c296e749f92fb070cde23a1d46ec5bb990868e33b40f0a1ace8",
+      "checks": "6b35ba4fdf08c800cda24684f4077971e93f60b0c3106fdc6808fdccfca75da0",
+      "acceptance": "3f2155d009a047c0420c74304c18f76ed990e67f13631e9d18bf07442b9b2c9d",
+      "calibration": "c1593aa812ac74543c32da79af3801b50ea2360a80dd8540e2b8fe66a34b60d6"
+    },
+    "negative": {
+      "id": "negative",
+      "kind": "refactor",
+      "result": "Use builtin any and preserve short-circuiting on the first negative.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "7f9947ed250141676dff2c63c02415538bd7efbf6a6a8a938a513a579f3af62b",
+      "checks": "b25cf1623c440e72996cbc995b40d69264ae075f6de36bf0654522ca4feaa244",
+      "acceptance": "401326fba5c47a2de70617e9e450b02d2336e62cdd6aedfed2eb6a15a2bcec16",
+      "calibration": "3dbf8489478677d0a79a09b5dd308c11bfba2834e224c78d056b0b6f9967dd0b"
+    },
+    "render": {
+      "id": "render",
+      "kind": "refactor",
+      "result": "Replace string accumulation with join preserving the trailing colon after each value.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "37b63e5e94693bc3e9210dddb1e1db1b76b011fc61974b2ce3b705c332c9064a",
+      "checks": "d6163c6064f6b684f02e5dc6d9fe66a8251d5c8d9d7227c93e2e757bc94d65fe",
+      "acceptance": "dacea073e147b89f3c423f106d5aef9a3307d26e1039ddb1ccb20eb278169bd3",
+      "calibration": "4cf7efb8af2bf1ca23d6ddaf1e0750d30f3bb3790b13c5e363e09e692c3c17d0"
+    },
+    "gcd": {
+      "id": "gcd",
+      "kind": "refactor",
+      "result": "Replace recursion with a while loop, preserving gcd of a nonnegative integer pair.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "0333504fe3ada038c4059208a35ce0b619c7d34c8dffc2aae79c5b039aab386f",
+      "checks": "a2d1302dada92d43e983f1368c3752b870a6fba04463e9ab91fff1d14d79fd19",
+      "acceptance": "64e354aa036a80ef5715b7839f0c597446099f706a88ce2c420f3ec1ca75ef32",
+      "calibration": "34b3db3551730f64a3a376458a30fded9a5d8352b04c4e3e0dbd8ad04a162a7d"
+    },
+    "palindrome": {
+      "id": "palindrome",
+      "kind": "unit_test",
+      "result": "Add executable top-level assertions in test_solution.py. Text palindrome ignores case and spaces.",
+      "write": [
+        "test_solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "test_solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "10fcd20a5b7395bc5a020b4683918808afacc37828086f826be22928bb89b8dc",
+      "checks": "32d6b504da5db6b3f82a60784508a4a1d9384b830f0f819a9fdbaf025ee11fec",
+      "acceptance": "6568e9a1afed99318c26a8c52a590ca58ce4ea986f3ce635d831730739c4883f",
+      "calibration": "517f61d2fe286ef5bd46d0f7df25030094705b312fea3fbe30d461c40ad43d75"
+    },
+    "clamp": {
+      "id": "clamp",
+      "kind": "unit_test",
+      "result": "Add executable top-level assertions in test_solution.py. Clamp to [0,100].",
+      "write": [
+        "test_solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "test_solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "a0bdda46e6b90c0cfe99b5d0f489972bad66bf928e0bebf74f372641469aceaa",
+      "checks": "32d6b504da5db6b3f82a60784508a4a1d9384b830f0f819a9fdbaf025ee11fec",
+      "acceptance": "7c22987b7c8573f87220cbeb1380bf2da365ae098ac22bc57ad4a5c956849c1f",
+      "calibration": "72272d2297acca3423da640ce2d2cbd3ff9a738dcb6177c8f34213f4c5e6dbda"
+    },
+    "factorial": {
+      "id": "factorial",
+      "kind": "unit_test",
+      "result": "Add executable top-level assertions in test_solution.py. Return factorial including zero.",
+      "write": [
+        "test_solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "test_solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "c706497e9716d3e21e2b007c1714a32b34cb793798366eb3d7ac1b16477e0975",
+      "checks": "32d6b504da5db6b3f82a60784508a4a1d9384b830f0f819a9fdbaf025ee11fec",
+      "acceptance": "2bcd796aa8e2a8ce3abd2b39e1206f8ef63638d1ed11e7fe14631603a2f5a941",
+      "calibration": "0a0f1722e238c62621ac18161cd8c9010bc06341a0de7eec0ff6f4e1b39f8abb"
+    },
+    "intersection": {
+      "id": "intersection",
+      "kind": "unit_test",
+      "result": "Add executable top-level assertions in test_solution.py. Return sorted intersection with no duplicates for a pair of integer lists.",
+      "write": [
+        "test_solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "test_solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "d9d6cf9c431950e546a7538bbd991e70b8d71431f1a226dcb9739178a49c943e",
+      "checks": "32d6b504da5db6b3f82a60784508a4a1d9384b830f0f819a9fdbaf025ee11fec",
+      "acceptance": "73ecff2c0fd9db6e80f0b897789f95a5a5e806ade97f9ab8fe15f2d75d61c4e7",
+      "calibration": "60063d8b1577e7b7b2bd52bb18e7668e22f1d01fcb1ef800da0250ddd85e8fb6"
+    },
+    "extension": {
+      "id": "extension",
+      "kind": "unit_test",
+      "result": "Add executable top-level assertions in test_solution.py. Return last suffix with dot, empty for dotfiles without extension.",
+      "write": [
+        "test_solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "test_solution.py",
+        "visible.py"
+      ],
+      "difficulty": "structural",
+      "base": "00e511403afe9709dcdeb50d5bc8d66eec012c6bcdf9122049064c2a6a133825",
+      "checks": "32d6b504da5db6b3f82a60784508a4a1d9384b830f0f819a9fdbaf025ee11fec",
+      "acceptance": "dc9b6785dbad26dc1f2d90a6cffb24d106d453438594cd9a681dc815f13f3c1d",
+      "calibration": "eb55d2affc95286cae16c2a67a2daa5af3d39336a6f1f148729fb4cdc3313b9d"
+    },
+    "duration": {
+      "id": "duration",
+      "kind": "integration",
+      "result": "helper.solve decomposes integer seconds into (total minutes,seconds). solution.solve renders MM:SS with at least two digits for each.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "0af002368056a03b5f557530db153ebe0e6fb10114774afb37bf1da91bf2a70d",
+      "checks": "aa5b85a9a9bc8dbf2ecaed7de23a3f413ab56ce8f62bd07f8e0aa2f3a00b4c0f",
+      "acceptance": "006284afe21ae69f79cc249a00981269a0a7db13b83ff055f3c3d15daef82fb5",
+      "calibration": "8bc1efb22a38eadc2a3628e2d467c1794a93dc25fce324a13511973effe15fcc"
+    },
+    "cartesian": {
+      "id": "cartesian",
+      "kind": "integration",
+      "result": "helper.solve returns Cartesian pairs of two lists in nested-loop order. solution.solve filters equal elements.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "cb9a7cc5568cf7b8263952ffffe5933fe421aa76568c0fea053f7b501a482259",
+      "checks": "2f60b9ac718c9f10b98dbad0527983f4bff45e62d66ee103c4977214acbc4d91",
+      "acceptance": "60cb7194da0ba4c5b4617790b4e745f259ec84150d6905cd87a4c4cfcfd53d35",
+      "calibration": "503928640af10602e8ebde1c884b6327dd777944898563cc29df568d8f08d2fa"
+    },
+    "checksum": {
+      "id": "checksum",
+      "kind": "integration",
+      "result": "helper.solve computes integer sum of bytes modulo 256. solution.solve returns two uppercase hexadecimal digits.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "312aac4081d7790915f35a8a9afabe944dd325e46c8c3286df8197c38ab886ea",
+      "checks": "9182313191d397d67415b5994f3a60f51eb46e338d4218473bf425d6299828c8",
+      "acceptance": "2e909cc90eb9ff0135037684bd08ef6d3d8abe38f17284e7d3c86f98a0d3958e",
+      "calibration": "0b0888a84eeedfbd046d7fe6f05d8e6b44ced5b633b459ca7e77cf097caf066d"
+    },
+    "histogram": {
+      "id": "histogram",
+      "kind": "integration",
+      "result": "helper.solve counts letters in a string. solution.solve returns the most frequent letter breaking ties lexicographically, or None.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "15d33d95648301ae5e52554bd8fb24b01f4eadcf5ae41edea258c42ad6b5c103",
+      "checks": "0770484fba7a01a73da9e75ac5bcce6ce218d19922c00d4b845f784ca4916031",
+      "acceptance": "3929c21401c16a5f133630bdd5832d0d595edc8ecd71b3d6ce3b88173e194d91",
+      "calibration": "8260bf368a47e1a4e7735d02130d280aec2d2ca222e7ed1eb3c9a4b73d6b4e89"
+    },
+    "overlap": {
+      "id": "overlap",
+      "kind": "integration",
+      "result": "helper.solve intersects a pair of closed integer intervals as (max start,min end). solution.solve returns number of common integers.",
+      "write": [
+        "helper.py",
+        "solution.py"
+      ],
+      "read": [
+        "helper.py",
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "linked",
+      "base": "8f734aa3f1b8bd694ec015d66d3d3dc6604ea9076282973cb77c27133ab835df",
+      "checks": "6d193171a3b58c4bd61ff176ec432a15205380748c60592f3763c4c67bc1d1fd",
+      "acceptance": "63b18d809c2a160823c950bec204baef752becc91579dbddeb9cf67ed6e09217",
+      "calibration": "b0809f2b946896b6c1350042b8e9fffc9e9bd9479a60149ba25e665d3da2c557"
+    },
+    "rotate": {
+      "id": "rotate",
+      "kind": "feature",
+      "result": "Extend identity copy of list with optional signed right rotation k, returning a fresh list.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "fbb8460f568dd9120a769f888d8280edcfd57e63f739d62c1388059959e5c08c",
+      "checks": "91001aa90f242b62fd17ec4c5fa4a65a113158a984f70cd211072e873e43bc19",
+      "acceptance": "9e48437bde80901ebe766f20bf980c3b3e5aa6eb11c682382988c7d897047b08",
+      "calibration": "c7f304b9f2263b41f9ecebb44f102b8226fd7347f809284e34831a9b66b1126c"
+    },
+    "escape": {
+      "id": "escape",
+      "kind": "feature",
+      "result": "Extend rendering str(x) with optional HTML escaping including quotes.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "57f9461c322892c98c0b96faa5ca9ad5aacfcc420462abd971254591396401f6",
+      "checks": "eff44ed7a610c2f6723ddf3ef9e6a149f2c540c138e46eb50683400ee3e15685",
+      "acceptance": "6486fc2ad1211e677f082a71f285afcb07f0f7e438791e169f20588f4ce21864",
+      "calibration": "e2dbccacb63fe7f50fa73e2872fe8425d4c36b740a27cae65db4eda3b8774798"
+    },
+    "chunks": {
+      "id": "chunks",
+      "kind": "feature",
+      "result": "Extend single-list wrapping with optional positive chunk size n. Invalid n raises ValueError.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "4b31a0dcc5b698ed706afb2487d256beb5388b2514ab728138a2d528d614a3b8",
+      "checks": "89f393c9f465f5ea22353701b112d4efddf6a577aa400761fc90b9dfa0899430",
+      "acceptance": "12b21202e2c82a1e1e03e119ea833754b66f30caa2353f7d4a52e896c2a09650",
+      "calibration": "07e853d6f170984adf7465c50bbf338d37f01375ea7bbb9dbefc41de2e42c22f"
+    },
+    "nearest": {
+      "id": "nearest",
+      "kind": "feature",
+      "result": "Extend exact sorted list search to optionally return insertion index for a missing value. Use first duplicate.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "b734d929c138eef10fd9b96074ad3686e2454bced2d10fe59e193ad2341fcb41",
+      "checks": "bde7d0e9c91dad1bfbb9b4f7881cbdb20fa42aa678a6ef83414f2cffdf43f92b",
+      "acceptance": "c802752b0b4e8a7ef422d101daf8f18a78a9105adc0a5785698527d7afb8e1eb",
+      "calibration": "15b2e4b7ce1f7a1f718e54d7d419d70538ebe8bd18797721d1dbd529f6ece096"
+    },
+    "unique": {
+      "id": "unique",
+      "kind": "feature",
+      "result": "Extend sorted numeric output with optional distinct descending mode, while preserving default duplicates.",
+      "write": [
+        "solution.py"
+      ],
+      "read": [
+        "solution.py",
+        "visible.py"
+      ],
+      "difficulty": "bounded",
+      "base": "260901cffc01eaff1f2d3d77f9cf956926e77a2045f30a9300a5e2ced768a0c5",
+      "checks": "3231918a2758b7a2302cdaea669efa0547ba0f1253a5f35b6ef9b6f5214bfc61",
+      "acceptance": "9a045cb3b2c208eb6dff1656c09526fdf029347515f6012867b12b053e1733e8",
+      "calibration": "962614af5e02807f6e11294ef34d5098e01ce4f2f644046a7a9f52bebfb874c3"
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "prompt": 6700,
+  "compact": 6168,
+  "bytes": {
+    "diff": 4011,
+    "requirements": 2000,
+    "findings": 6,
+    "instructions": 529,
+    "structure": 154,
+    "schema": 322
+  },
+  "recorded_tokens": 19197,
+  "tokens_by_component": null,
+  "cases": {
+    "v3": {
+      "count": 6,
+      "full": 8140,
+      "compact": 7550,
+      "warnings": 3
+    },
+    "v4": {
+      "count": 2,
+      "full": 4221,
+      "compact": 3887,
+      "warnings": 1
+    }
+  },
+  "wire": {
+    "baseline": {
+      "body": 54277,
+      "by_role": {
+        "developer": 51703,
+        "user": 764
+      },
+      "schema": 310
+    },
+    "full": {
+      "body": 61247,
+      "by_role": {
+        "developer": 51703,
+        "user": 7734
+      },
+      "schema": 310
+    },
+    "compact": {
+      "body": 60693,
+      "by_role": {
+        "developer": 51703,
+        "user": 7180
+      },
+      "schema": 310
+    }
+  },
+  "halved": false
+}

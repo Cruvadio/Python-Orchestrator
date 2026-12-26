@@ -24,6 +24,8 @@ orchestrator-gui = "orchestrator_gui:main"
 
 [tool.setuptools.package-data]
 orchestrator_ui = ["*.png"]
+benchmarks = ["stage41-pilot*.json", "stage41-v3-failures.json", "stage43-v4-failures.json",
+              "stage47-profile.json", "stage49-*.json", "stage50-pilot.json"]
 
 [tool.setuptools]
 packages = ["isolation", "benchmarks", "orchestrator_ui"]
@@ -41,5 +43,6 @@ py-modules = [
     "orchestrator_series", "orchestrator_summary",
     "orchestrator_usage", "orchestrator_usage_links", "orchestrator_usage_gui",
     "orchestrator_checkpoints", "orchestrator_diagnostics",
-    "orchestrator_forecast",
+    "orchestrator_forecast", "orchestrator_attempts", "orchestrator_flash_budget",
+    "orchestrator_mission", "orchestrator_inspection", "orchestrator_outcomes",
 ]

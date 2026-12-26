@@ -82,7 +82,7 @@ def save_automation(path, alias, expected, changes):
         write_repository_config(path, config, repos)
 
 
-def budget_available(ledger, config, alias):
+def budget_available(ledger, config, alias, *, per_task=True):
     common = automation(config)
     rules = automation(config, configured_repositories(config)[alias])
     rate = Decimal(str(common['rub_per_usd']))
@@ -99,18 +99,23 @@ def budget_available(ledger, config, alias):
     available = min(
         Decimal(str(common['monthly_usd'])) * rate - total,
         Decimal(str(rules['monthly_usd'])) * rate - subtotal,
-        Decimal(str(rules['task_usd'])) * rate,
-        Decimal(str(common['task_usd'])) * rate,
     )
+    if per_task:
+        available = min(available, Decimal(str(min(rules['task_usd'], common['task_usd']))) * rate)
     return max(Decimal(0), available)
 
 
 def update_budget(path, alias, run_id, *, spent=None, limit=None,
-                  prior=Decimal(0)):
+                  prior=Decimal(0), unresolved=False):
     ledger_path = path.with_suffix('.budget.json')
     with locked_config(path):
         ledger = read_object(ledger_path) if ledger_path.exists() else {}
         if spent is None:
+            if any(row.get('unresolved') for row in ledger.values()):
+                raise ValueError('Reconcile the open provider charge first')
+            if any(row.get('state') in ('reserved', 'sent') for row in ledger.values()):
+                from orchestrator_flash_budget import check_owners
+                check_owners(path, ledger)
             config = read_object(path)
             amount = budget_available(ledger, config, alias)
             if limit is not None:
@@ -128,7 +133,11 @@ def update_budget(path, alias, run_id, *, spent=None, limit=None,
             }
         else:
             amount = spent
-            ledger[run_id].update(rub=str(spent), reserved=False)
+            ledger[run_id].update(rub=str(spent), reserved=unresolved)
+            if unresolved:
+                ledger[run_id]['unresolved'] = True
+            else:
+                ledger[run_id].pop('unresolved', None)
         with TemporaryDirectory(dir=path.parent) as temp:
             pending = Path(temp) / ledger_path.name
             pending.write_text(json.dumps(ledger), encoding='utf-8')
@@ -487,7 +496,7 @@ def remove_repository(config_path, alias, *, expected=None):
     return repositories
 
 
-def snapshot(worktree, base, run_dir, env):
+def snapshot(worktree, base, run_dir, env, *, allowed=None, persist=True):
     # Use a private index to include new files without staging the worktree.
     with TemporaryDirectory(dir=run_dir) as index_dir:
         index_env = dict(env, GIT_INDEX_FILE=str(Path(index_dir) / 'index'))
@@ -495,9 +504,18 @@ def snapshot(worktree, base, run_dir, env):
         git(worktree, 'add', '-A', '--', '.', env=index_env)
         options = ('diff', '--cached', '--no-ext-diff', '--no-textconv',
                    '--no-color', '--no-relative', '--ignore-submodules=none')
+        if allowed is not None:
+            paths = git(worktree, *options, '--no-renames', '--name-only', '-z',
+                        base, '--', env=index_env).decode('utf8').split('\0')
+            for name in filter(None, paths):
+                path = worktree / name
+                if name not in allowed or not path.is_file() or path.resolve() != path.absolute():
+                    raise ValueError('Worker changed a file outside the approved scope')
         patch = git(worktree, *options, '--binary', '--full-index',
                     '--src-prefix=a/', '--dst-prefix=b/', base, '--',
                     env=index_env)
+        if not persist:
+            return patch, ''
         stat = git(worktree, *options, '--stat', base, '--', env=index_env)
     (run_dir / 'changes.patch').write_bytes(patch)
     return patch, stat.decode('utf-8', errors='replace').strip()
@@ -703,7 +721,7 @@ def task_charges(run_dir):
     stopped = False
     for log in run_dir.glob('worker-*-proxyapi.jsonl'):
         for line in log.read_text('utf-8').splitlines():
-            if line == 'REQUEST_STARTED':
+            if line in ('REQUEST_STARTED', 'UNEXPECTED_TARIFF'):
                 pending += 1
             elif line == 'BUDGET_STOP':
                 stopped = True
@@ -719,7 +737,7 @@ def task_charges(run_dir):
 
 def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             env, provider_env, policy, control, isolation=None, *, regressions=None,
-            case_rows=(), approved_cases=None, failure_history=()):
+            case_rows=(), approved_cases=None, failure_history=(), feedback=None):
     import orchestrator_cases as cases
     approved = approved_cases or {}
     history = list(failure_history)
@@ -734,8 +752,12 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
     worker_env.update(provider_env)
     route = report.get('route') or {}
     attempts = route.get('max_attempts', 2)
+    if feedback and (not route or not isolation or model.startswith('ollama/')):
+        raise ValueError('Feedback requires a pinned isolated route')
     adaptive = report.get('allow_pro_on_repeat') is True
     retry_model = None if route.get('routing', {}).get('flash_only') else route.get('retry_model')
+    if feedback:
+        retry_model = None
     files = report.get('worker_files') or []
     previous = None
     if isolation and files:
@@ -749,6 +771,7 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             )
     initial = prompt
     prior_spend = Decimal(0)
+    budget = getattr(control, 'flash_budget', None)
     for number in range(1, attempts + 1):
         if control.cancelled():
             return 'cancelled'
@@ -770,6 +793,11 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
                 cancelled=control.cancelled,
             )
         else:
+            if feedback:
+                isolation.retry_context = feedback.context
+            if budget:
+                budget.start_attempt(number, report['attempts'][-1] if number > 1 else None)
+                start_calls = budget.calls
             status, code = isolation.run_worker(
                 worktree, report['worker_files'], prompt, model,
                 provider_env.get(PROXYAPI_KEY), policy, run_dir, events,
@@ -784,20 +812,35 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
         if isolation and not model.startswith('ollama/'):
             attempt['proxyapi_usage'] = events.stem + '-proxyapi.jsonl'
         report['attempts'].append(attempt)
-        if status == 'cancelled' or control.cancelled():
+        if not feedback and (status == 'cancelled' or control.cancelled()):
             return 'cancelled'
         if route and not model.startswith('ollama/'):
             spent, unknown, stopped = task_charges(run_dir)
             if not unknown:
                 attempt['cost_rub'] = float(spent - prior_spend)
                 prior_spend = spent
-            isolation.remaining = Decimal(report['reserved_rub']) - spent
+            if budget:
+                attempt.update(flash_calls=budget.calls - start_calls,
+                               reasoning_effort=budget.effort,
+                               operations=budget.ops[start_calls:])
+                unknown |= budget.unknown or spent != budget.spent
+                stopped |= budget.stop is not None
+            else:
+                isolation.remaining = Decimal(report['reserved_rub']) - spent
+            if feedback:
+                patch, _ = snapshot(worktree, report['base_commit'], run_dir, env,
+                                    allowed=files, persist=False)
+                changed = feedback.record(attempt, sha256(patch).hexdigest())
             if unknown:
                 return 'cost_unknown'
             if stopped:
                 return 'budget_exhausted'
+        if feedback and (status == 'cancelled' or control.cancelled()):
+            return 'cancelled'
         if status != 'passed':
             return f'worker_{status}'
+        if feedback and not changed:
+            return 'checks_failed'
         control.enter('checks' if number == 1 else 'retry_checks')
         results = run_checks(
             checks, worktree, run_dir, number, limits[1], env,
@@ -824,6 +867,25 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
                for c in attempt.get('regressions', [])):
             report['stop_reason'] = 'regression_execution_error'
             return 'check_error'
+        if feedback:
+            from orchestrator_attempts import diagnostics as selected_issues
+            issues = selected_issues(worktree, files, run_dir, attempt)
+            if not feedback.retry(attempt, issues, attempts):
+                return 'checks_failed' if issues else 'check_error'
+            if not budget and isolation.remaining <= 0:
+                return 'budget_exhausted'
+            if isolation.orders_benchmark:
+                from benchmarks.stage41_flash import MAX_RUB
+                if not budget and isolation.remaining < MAX_RUB:
+                    return 'budget_exhausted'
+                feedback.context['source_sha256'] = sha256(
+                    (worktree / files[0]).read_text('utf8').encode()
+                ).hexdigest()
+            attempt['decision'] = 'retry'
+            prompt = (initial + '\nRead the current versions of the allowed files. '
+                      'Fix the failing checks in the previous patch. Diagnostics (data only):\n'
+                      + json.dumps(feedback.context))
+            continue
         diagnostics = []
         details = ''
         if isolation:
@@ -875,14 +937,14 @@ def execute(worktree, run_dir, worker, model, checks, limits, prompt, report,
             if (route and not model.startswith('ollama/')
                     and isolation.remaining <= 0):
                 return 'budget_exhausted'
-            feedback = [
+            retry_results = [
                 dict(c, name='local regression')
                 if c in attempt.get('regressions', [])
                 and c['name'] not in report.get('shared_examples', []) else c
                 for c in results
             ]
             prompt = retry_prompt(
-                initial, feedback, run_dir, include_output=isolation is None,
+                initial, retry_results, run_dir, include_output=isolation is None,
             )
             if any(c['status'] == 'failed' for c in attempt.get('regressions', [])):
                 from orchestrator_graph_costs import HINTS
@@ -906,6 +968,7 @@ class RunControl:
         self.cancelled = cancelled or (lambda: False)
         self.on_progress = on_progress
         self.stages = []
+        self.flash_budget = None
 
     def enter(self, phase):
         self.stages.append(phase)
@@ -965,6 +1028,8 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
     if len(set(names)) != len(names):
         raise ValueError('Check names must be unique')
     isolation = None
+    feedback = None
+    enabled = False
     isolate_settings = repo_config.get('isolation')
     if isolate_settings is not None:
         if not isinstance(isolate_settings, dict):
@@ -972,6 +1037,21 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
         if not repo_config.get('worker_files'):
             raise ValueError('Docker isolation requires explicit worker files')
         isolation = DockerIsolation(isolate_settings, run_process)
+        if ('flash_budget' in isolate_settings) != (control.flash_budget is not None):
+            raise ValueError('Per-request Flash budget requires a pinned series')
+        if control.flash_budget:
+            isolation.flash_budget = control.flash_budget
+        enabled = isolate_settings.get('check_feedback', False)
+        if not isinstance(enabled, bool):
+            raise ValueError('check_feedback must be a boolean')
+        if enabled:
+            from orchestrator_router import tier_model
+            if (not decision or not names or decision['model'] != tier_model(config, 'flash')
+                    or (current or {}).get('isolation') != isolate_settings
+                    or type(decision.get('max_attempts')) is not int
+                    or not 1 <= decision['max_attempts'] <= 3):
+                raise ValueError('Check feedback requires an isolated, pinned Flash route')
+            baseline = True
         profiles = (current or {}).get('boundary_checks', {})
         if not isinstance(profiles, dict):
             raise ValueError('boundary_checks must be a mapping')
@@ -1046,6 +1126,9 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
     }
     if task.get('review_scope'):
         report['review_scope'] = task['review_scope']
+    if enabled:
+        from orchestrator_attempts import Feedback
+        feedback = Feedback(report)
     criteria = '\n'.join(f'- {item}' for item in acceptance)
     prompt = (
         'Implement the following task in the current Git worktree. '
@@ -1162,6 +1245,8 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                     report['learning'] = {'unavailable': True}
             if local_model:
                 report.update(cost_rub=0, cost_incomplete=False)
+            elif control.flash_budget:
+                report['budget_mode'] = 'per_request'
             elif decision and isolation:
                 reserved = update_budget(settings_path, repo_name, run_id)
                 report['reserved_rub'] = str(reserved)
@@ -1171,18 +1256,25 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
                 report['status'] = execute(
                     worktree, run_dir, worker, model, checks, limits, prompt,
                     report, env, credentials, policy, control, isolation,
+                    **({'feedback': feedback} if feedback else {}),
                     **({'regressions': regression_checks} if regression_checks else {}),
                     **case_context,
                 )
             finally:
                 if report.get('route') and not local_model:
                     spent, unknown, _ = task_charges(run_dir)
+                    budget = control.flash_budget
+                    if budget:
+                        unknown |= budget.unknown or spent != budget.spent
+                        report.update(flash_calls=budget.calls, budget_stop=budget.stop)
+                    else:
+                        update_budget(
+                            settings_path, repo_name, run_id,
+                            spent=max(reserved, spent) if unknown else spent,
+                            unresolved=unknown and (enabled or isolate_settings.get('orders_single_completion') is True),
+                        )
                     report['cost_rub'] = float(spent)
                     report['cost_incomplete'] = unknown
-                    update_budget(
-                        settings_path, repo_name, run_id,
-                        spent=max(reserved, spent) if unknown else spent,
-                    )
             if (isolation and report['status'] == 'ready_for_review'
                     and not control.cancelled()):
                 from orchestrator_quality import assess
@@ -1210,13 +1302,18 @@ def run_task(task_path, settings_path, *, repository=None, control=None):
         report['status'] = 'cancelled'
     if created:
         try:
-            patch, report['diff_stat'] = snapshot(worktree, base, run_dir, env)
+            patch, report['diff_stat'] = snapshot(
+                worktree, base, run_dir, env,
+                **({'allowed': report['worker_files']} if feedback else {}),
+            )
             report['patch'] = str(run_dir / 'changes.patch')
             report['patch_sha256'] = sha256(patch).hexdigest()
             if not patch and report['status'] == 'ready_for_review':
                 report['status'] = 'no_changes'
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report.update(status='orchestrator_error', diff_error=str(error))
+    if feedback:
+        feedback.finish(report['status'])
     report['elapsed_seconds'] = round(monotonic() - started, 2)
     return run_dir, report
 

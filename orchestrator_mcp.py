@@ -140,6 +140,10 @@ def run_job(folder, config):
             control.cancelled = interrupted
             if interrupted():
                 raise ValueError('Series stopped before dispatch')
+            if 'flash_budget' in plan:
+                from orchestrator_flash_budget import Budget
+                control.flash_budget = Budget(config, plan, task, folder.name,
+                                              deadline, interrupted)
         if task.get('route'):
             settings = read_object(config)
             assessment = Assessment(**task['route']['routing'])
@@ -924,6 +928,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
             'review_scope': review_scope,
             'graph_id': graph_job['graph_id'] if graph_job else None,
             'series_id': graph_job.get('series_id') if graph_job else None,
+            'node_id': graph_job.get('node_id') if graph_job else None,
+            'phase': graph_job.get('phase') if graph_job else None,
             'previous_runs': graph_job.get('prior', []) if graph_job else [],
             'allow_pro_on_repeat': graph_job.get('adaptive', False) if graph_job else False,
             'graph_policy': graph_job.get('policy') if graph_job else None,
@@ -1044,6 +1050,9 @@ def create_server(config, jobs, *, allow_file_selection=False,
             graph_scope, guard = graph_session_binding(
                 graph, disputed, options.get('graph_session_scope', 'graph'),
             )
+            if coordinator and coordinator.limits.get('single_review_per_wave'):
+                graph_scope, guard = coordinator.review_binding(graph)
+                root = coordinator.folder / 'reviewers'
         return Reviewer(root, repo, path,
                         cancelled=coordinator.stopped if coordinator else None,
                         effort=effort,
@@ -1526,6 +1535,8 @@ def create_server(config, jobs, *, allow_file_selection=False,
                 baseline=True, routing=routing, model=options.get('model'),
                 graph_job=dict(task_id=node['task_id'],
                                series_id=options.get('series_id'),
+                               node_id=node['id'],
+                               phase='repair' if node.get('previous') else 'implementation',
                                prior=[Path(p['report_path']).parent.name
                                       for p in node.get('previous', [])[node.get('history_start', 0):]],
                                adaptive=options.get('allow_pro_on_repeat', False),
@@ -1711,6 +1722,17 @@ def create_server(config, jobs, *, allow_file_selection=False,
         joint = options.get('joint', False)
         if type(joint) is not bool:
             raise ToolError('Expected boolean reviewer.joint')
+        single = coordinator and coordinator.limits.get('single_review_per_wave')
+        calls = sum(m is not None for m in candidates.values())
+        if single:
+            coordinator.guard()
+            paid = [group for group in batches
+                    if any(candidates[k] is not None for k in group['graph_ids'])]
+            if not joint or len(paid) > 1:
+                raise ToolError('Review would exceed one CLI call per wave')
+            # Reserve even on a cache hit. A changed check must never turn a
+            # zero-call preview into an unreserved paid review.
+            calls = 1
         results = {}
         if authorized:
             from orchestrator_graph_review import joint_reviews
@@ -1726,7 +1748,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
                             graph_id, patches[graph_id], True, queue=queue,
                             planned=manager.batch_key() if manager else (),
                         )
-                    for result in joint_reviews(queue or []):
+                    for result in joint_reviews(queue or [], allow_split=not single):
                         key = result['graph_id']
                         path = graphs.path(key)
                         graph = read_object(path)
@@ -1735,7 +1757,7 @@ def create_server(config, jobs, *, allow_file_selection=False,
         return {
             'joint': joint,
             'batches': batches, 'results': results, 'usage': review_usage(results),
-            'max_cli_calls': sum(m is not None for m in candidates.values()),
+            'max_cli_calls': calls,
         }
 
     @mcp.tool
@@ -2282,9 +2304,14 @@ def create_server(config, jobs, *, allow_file_selection=False,
         replacement per graph. Reuse the same request ID after a disconnect."""
         if not authorized or limits.max_cli_calls and not review_authorized:
             raise ToolError('Explicit worker and applicable review consent required')
+        # Preserve request IDs for series submitted before wave limits existed.
+        options = limits.model_dump()
+        if not limits.single_review_per_wave and limits.review_credit_threshold is None:
+            options.pop('single_review_per_wave')
+            options.pop('review_credit_threshold')
         request = dict(kind='series', repo=repo, base_ref=base_ref,
                        items=[i.model_dump() for i in items],
-                       limits=limits.model_dump(), authorized=authorized,
+                       limits=options, authorized=authorized,
                        review_authorized=review_authorized)
         state = await ops.start(request_id, request, wait_seconds)
         return response(checked_operation(state['id'], 'series', state), compact)

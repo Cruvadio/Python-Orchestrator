@@ -74,7 +74,7 @@ def graph_digest(graph):
                 from orchestrator_quality import brief
                 node['quality'] = brief(report['quality'])
             attempts = report.get('attempts', [])
-            for key in ('escalation', 'prior_failures', 'test_cases'):
+            for key in ('escalation', 'prior_failures', 'test_cases', 'feedback'):
                 if key in report:
                     node[key] = report[key]
             node['attempts'] = len(attempts)

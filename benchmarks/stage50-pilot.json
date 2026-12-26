@@ -1,0 +1,292 @@
+{
+  "version": 1,
+  "source": "measured",
+  "side": "D",
+  "pair": "pilot",
+  "manifest": "a4506ad8067c426413e3494b7b7e44f762dbdb61113272447d9eff001d13648a",
+  "profile": "cac92004299f2742f00d44e6894d9b38c667d51ad5a5fbcc79a79bc87a724eac",
+  "authorization": "35dd18ac3907e4df664f1ccdec94d8b16e17f02364bc608f81629cbcde8ad6a7",
+  "build": "546e0a434ddf1b50ba50845bb57e2e3eac048767aab3b95b49a2f7675d4154a4",
+  "tasks": {
+    "pilot-wrap": {
+      "kind": "small_fix",
+      "session": "551aa8b7518b88c529e058e0eada377927d8fee3cd49ef11f710d653e0b84854",
+      "base": "39f53296040a79e80625a5f2d48a6cde09196710",
+      "stamp": "779ae1c40e063038696b8f1962f322125ec29d883f261a7e2f4c7b9f6e25c1c8",
+      "patch": "a6e61f320adc14744bd797e39bdc4595848c0329adf31d57a8dc1b758ab7375e",
+      "scope": "509f273a72004c8935edac5086664adfcbb8353881567caee5529d058a0c2aa7",
+      "first": null,
+      "final": {
+        "author": "codex",
+        "sha": "25eb823fa3ed4838713423a89a0dc19303bf923a642304b46b2292760c547482",
+        "scope": true,
+        "regressions": true,
+        "review": true,
+        "tests": true,
+        "accepted": true
+      },
+      "required": false,
+      "review": null,
+      "history": [
+        {
+          "type": "edit",
+          "author": "codex",
+          "turn": "304c867ac5a5114d37fa7e0d75ae4de49ce3a59e1a4131d2474a33d82446395a"
+        },
+        {
+          "type": "review",
+          "author": "codex",
+          "turn": "f378a834bd9a5f81633ab153927a13eb7bfc110bc756ce510fac5d2f4f59439c"
+        }
+      ],
+      "operations": [],
+      "start": 0.4159433841705322,
+      "end": 12.689972877502441,
+      "reason": null
+    },
+    "pilot-depth": {
+      "kind": "transform",
+      "session": "d47af73fbe2bec8630fe799b0dce4113a0652a924f807ba14707aa8b589c9fd6",
+      "base": "19652fba46b71391a2ba48aed4694bb0bbed4abb",
+      "stamp": "17742623f0b667b9802a809dff99a6d85b879195b2bbd4ee1e4914adb6295034",
+      "patch": "1f43e448e45e0023ba1a2f934f7f38a782e81b83618b98d59e9725f4d76d27dc",
+      "scope": "1dc67244f598801b2c5b6010ce021a24d3fdac85e441de6b736ad7157b675e27",
+      "first": null,
+      "final": {
+        "author": "codex",
+        "sha": "45059b08a6fb7fbb9631cd7374320e91649e363a2acf8726a6a4fba20b0773ef",
+        "scope": true,
+        "regressions": true,
+        "review": true,
+        "tests": true,
+        "accepted": true
+      },
+      "required": false,
+      "review": null,
+      "history": [
+        {
+          "type": "edit",
+          "author": "codex",
+          "turn": "51134c481cae6cc97fb430c26a2977243204e6c57690ffb39f5b4cc2038c6c64"
+        },
+        {
+          "type": "review",
+          "author": "codex",
+          "turn": "3a81275bf73a8be82d4cb9c17a65b299627f0eed46b4715c2e9888c41248e025"
+        }
+      ],
+      "operations": [],
+      "start": 12.689972877502441,
+      "end": 26.017162322998047,
+      "reason": null
+    },
+    "pilot-roman": {
+      "kind": "integration",
+      "session": "4f9bb0d9f729b5b5d50dfe1351effab5d058fb63721f4f61e8522bd24e916379",
+      "base": "e02fa18f5f0e9057d0d14115431831c46ced255e",
+      "stamp": "35e4d1e56781dea01ac224f8ed7f2f5f04abb2620d996de357f622fa2b726de9",
+      "patch": "f62cd9daaab78e5d84eabfcf93fc21726893b429099f2ae0205087618b0a7519",
+      "scope": "a59d140c15d6f08f36a2a7c626055b1e1d806e18de2e4134c0d3469e8ac7901e",
+      "first": null,
+      "final": {
+        "author": "codex",
+        "sha": "b08f01b8ab2c483ed2d0f9bdaab9a207a8dec6b48ef975761b3164cc46369111",
+        "scope": true,
+        "regressions": null,
+        "review": false,
+        "tests": null,
+        "accepted": false
+      },
+      "required": false,
+      "review": null,
+      "history": [
+        {
+          "type": "edit",
+          "author": "codex",
+          "turn": "3555e6ca1fc303c4bdec189b0d9939272f2c55e91a8a9029455a34478bdc9cbb"
+        },
+        {
+          "type": "review",
+          "author": "codex",
+          "turn": "1ffd6035b19728d62fbc3d0157618e01c05040589e0d086f60036c34eb73467d"
+        }
+      ],
+      "operations": [],
+      "start": 26.017162322998047,
+      "end": 46.86887264251709,
+      "reason": "final_review_rejected"
+    }
+  },
+  "receipts": [
+    {
+      "id": "304c867ac5a5114d37fa7e0d75ae4de49ce3a59e1a4131d2474a33d82446395a",
+      "tasks": [
+        "pilot-wrap"
+      ],
+      "thread": "18e587786d880b2245cdae69def14d62421c84a952b812695c0ec83d0ca8d429",
+      "kind": "chat",
+      "phase": "direct",
+      "usage": {
+        "input_tokens": 12506,
+        "cached_input_tokens": 0,
+        "output_tokens": 36,
+        "reasoning_output_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12506,
+        "credits": 0.6343
+      }
+    },
+    {
+      "id": "f378a834bd9a5f81633ab153927a13eb7bfc110bc756ce510fac5d2f4f59439c",
+      "tasks": [
+        "pilot-wrap"
+      ],
+      "thread": "551aa8b7518b88c529e058e0eada377927d8fee3cd49ef11f710d653e0b84854",
+      "kind": "chat",
+      "phase": "final",
+      "usage": {
+        "input_tokens": 12576,
+        "cached_input_tokens": 0,
+        "output_tokens": 16,
+        "reasoning_output_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12576,
+        "credits": 0.6328
+      }
+    },
+    {
+      "id": "51134c481cae6cc97fb430c26a2977243204e6c57690ffb39f5b4cc2038c6c64",
+      "tasks": [
+        "pilot-depth"
+      ],
+      "thread": "df2dd8fd2143f3764b353b9008727663ddd100e9a9b5e2b3c29451ace2c31a74",
+      "kind": "chat",
+      "phase": "direct",
+      "usage": {
+        "input_tokens": 12506,
+        "cached_input_tokens": 0,
+        "output_tokens": 100,
+        "reasoning_output_tokens": 17,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12506,
+        "credits": 0.6503
+      }
+    },
+    {
+      "id": "3a81275bf73a8be82d4cb9c17a65b299627f0eed46b4715c2e9888c41248e025",
+      "tasks": [
+        "pilot-depth"
+      ],
+      "thread": "d47af73fbe2bec8630fe799b0dce4113a0652a924f807ba14707aa8b589c9fd6",
+      "kind": "chat",
+      "phase": "final",
+      "usage": {
+        "input_tokens": 12629,
+        "cached_input_tokens": 0,
+        "output_tokens": 53,
+        "reasoning_output_tokens": 35,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12629,
+        "credits": 0.6447
+      }
+    },
+    {
+      "id": "3555e6ca1fc303c4bdec189b0d9939272f2c55e91a8a9029455a34478bdc9cbb",
+      "tasks": [
+        "pilot-roman"
+      ],
+      "thread": "ed78beeaca4da0cc4b82bd4ec4474d93deebc5aa560538b1c03df87b062f2077",
+      "kind": "chat",
+      "phase": "direct",
+      "usage": {
+        "input_tokens": 12558,
+        "cached_input_tokens": 0,
+        "output_tokens": 123,
+        "reasoning_output_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12558,
+        "credits": 0.65865
+      }
+    },
+    {
+      "id": "1ffd6035b19728d62fbc3d0157618e01c05040589e0d086f60036c34eb73467d",
+      "tasks": [
+        "pilot-roman"
+      ],
+      "thread": "4f9bb0d9f729b5b5d50dfe1351effab5d058fb63721f4f61e8522bd24e916379",
+      "kind": "chat",
+      "phase": "final",
+      "usage": {
+        "input_tokens": 12727,
+        "cached_input_tokens": 0,
+        "output_tokens": 407,
+        "reasoning_output_tokens": 388,
+        "cache_write_input_tokens": 0,
+        "new_input_tokens": 12727,
+        "credits": 0.7381
+      }
+    }
+  ],
+  "expected": [
+    "304c867ac5a5114d37fa7e0d75ae4de49ce3a59e1a4131d2474a33d82446395a",
+    "f378a834bd9a5f81633ab153927a13eb7bfc110bc756ce510fac5d2f4f59439c",
+    "51134c481cae6cc97fb430c26a2977243204e6c57690ffb39f5b4cc2038c6c64",
+    "3a81275bf73a8be82d4cb9c17a65b299627f0eed46b4715c2e9888c41248e025",
+    "3555e6ca1fc303c4bdec189b0d9939272f2c55e91a8a9029455a34478bdc9cbb",
+    "1ffd6035b19728d62fbc3d0157618e01c05040589e0d086f60036c34eb73467d"
+  ],
+  "threads": [
+    "18e587786d880b2245cdae69def14d62421c84a952b812695c0ec83d0ca8d429",
+    "551aa8b7518b88c529e058e0eada377927d8fee3cd49ef11f710d653e0b84854",
+    "df2dd8fd2143f3764b353b9008727663ddd100e9a9b5e2b3c29451ace2c31a74",
+    "d47af73fbe2bec8630fe799b0dce4113a0652a924f807ba14707aa8b589c9fd6",
+    "ed78beeaca4da0cc4b82bd4ec4474d93deebc5aa560538b1c03df87b062f2077",
+    "4f9bb0d9f729b5b5d50dfe1351effab5d058fb63721f4f61e8522bd24e916379"
+  ],
+  "inventory_complete": true,
+  "assigned": [
+    "pilot-wrap",
+    "pilot-depth",
+    "pilot-roman"
+  ],
+  "start": 0,
+  "end": 46.86887264251709,
+  "cache": "fresh",
+  "models": {
+    "codex": "gpt-6.2-sol",
+    "flash": "proxyapi/deepseek/deepseek-v4.1-flash-1214"
+  },
+  "effort": "medium",
+  "mechanisms": true,
+  "outside": {
+    "post_stop": {
+      "pilot-wrap": {
+        "sha": "25eb823fa3ed4838713423a89a0dc19303bf923a642304b46b2292760c547482",
+        "diff": "a6e61f320adc14744bd797e39bdc4595848c0329adf31d57a8dc1b758ab7375e",
+        "scope": true,
+        "visible": true,
+        "closed": true,
+        "post_stop": true
+      },
+      "pilot-depth": {
+        "sha": "45059b08a6fb7fbb9631cd7374320e91649e363a2acf8726a6a4fba20b0773ef",
+        "diff": "1f43e448e45e0023ba1a2f934f7f38a782e81b83618b98d59e9725f4d76d27dc",
+        "scope": true,
+        "visible": true,
+        "closed": true,
+        "post_stop": true
+      },
+      "pilot-roman": {
+        "sha": "b08f01b8ab2c483ed2d0f9bdaab9a207a8dec6b48ef975761b3164cc46369111",
+        "diff": "f62cd9daaab78e5d84eabfcf93fc21726893b429099f2ae0205087618b0a7519",
+        "scope": true,
+        "visible": true,
+        "closed": true,
+        "post_stop": true,
+        "adjacent_examples": true
+      }
+    },
+    "analysis": "excluded",
+    "development": "excluded"
+  }
+}

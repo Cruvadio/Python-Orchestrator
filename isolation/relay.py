@@ -55,7 +55,12 @@ class Request(BaseHTTPRequestHandler):
                     print('BUDGET_STOP', flush=True)
                     self.send_error(402, 'Automation budget reached')
                     return
-            self.forward_request(data)
+            self.authorized = False
+            try:
+                self.forward_request(data)
+            finally:
+                if self.authorized:
+                    print('FLASH_DONE', flush=True)
 
     def forward_request(self, data):
         if self.server.calls >= MAX_CALLS:
@@ -70,6 +75,22 @@ class Request(BaseHTTPRequestHandler):
         data['max_tokens'] = min(requested, MAX_OUTPUT)
         if data.get('stream'):
             data['stream_options'] = {'include_usage': True}
+        if getattr(self.server, 'dynamic', False) is True:
+            if (data.get('n', 1) != 1
+                    or any(key in data for key in ('reasoning', 'thinking', 'max_output_tokens'))):
+                self.send_error(400)
+                return
+            data['reasoning_effort'] = self.server.effort
+            data['max_tokens'] = min(data['max_tokens'], self.server.output_limit)
+            # Only numbers cross the private broker channel. The worker cannot
+            # access the approval pipe, configuration or provider key.
+            print('FLASH_QUOTE', len(json.dumps(data).encode()) + 1024,
+                  data['max_tokens'], flush=True)
+            if sys.stdin.readline().strip() != 'ALLOW':
+                self.send_error(402, 'Automation budget reached')
+                return
+            self.authorized = True
+            self.observed_reasoning = False
         local = getattr(self.server, 'ollama', False)
         if local:
             connection = HTTPConnection('host.docker.internal', 11434,
@@ -115,6 +136,16 @@ class Request(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             return
         usage = data.get('usage') if isinstance(data, dict) else None
+        if getattr(self, 'authorized', False) is True and isinstance(data, dict):
+            choices = data.get('choices')
+            for choice in choices if isinstance(choices, list) else ():
+                if isinstance(choice, dict):
+                    for part in ('message', 'delta'):
+                        message = choice.get(part)
+                        if isinstance(message, dict) and (
+                            message.get('reasoning_content') or message.get('reasoning')
+                        ):
+                            self.observed_reasoning = True
         if isinstance(usage, dict):
             if self.server.remaining is not None:
                 cost = usage.get('cost_rub')
@@ -123,8 +154,10 @@ class Request(BaseHTTPRequestHandler):
                     if charge.is_finite() and charge >= 0:
                         self.server.remaining = self.previous_balance - charge
             # Keep numbers and token breakdowns. Never record prompts or keys.
-            print(json.dumps({'model': self.server.model, 'usage': usage}),
-                  flush=True)
+            receipt = {'model': self.server.model, 'usage': usage}
+            if getattr(self, 'authorized', False) is True:
+                receipt['observed_reasoning'] = self.observed_reasoning
+            print(json.dumps(receipt), flush=True)
 
 
 def forward(incoming):
@@ -183,8 +216,12 @@ def main():
         server.run_id = run_id
         server.calls = 0
         server.ollama = budget == ['ollama']
+        server.dynamic = budget[:1] == ['per_request']
+        if server.dynamic:
+            _, server.effort, limit = budget
+            server.output_limit = int(limit)
         server.remaining = (Decimal(budget[0])
-                            if budget and not server.ollama else None)
+                            if budget and not server.ollama and not server.dynamic else None)
         server.quota = Lock()
         server.key = '' if server.ollama else sys.stdin.readline().strip()
         if not server.ollama and not server.key:

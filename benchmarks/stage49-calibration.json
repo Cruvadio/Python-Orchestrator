@@ -1,0 +1,286 @@
+{
+  "manifest": "a4506ad8067c426413e3494b7b7e44f762dbdb61113272447d9eff001d13648a",
+  "checks": {
+    "dev-triple": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "dev-separator": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "pilot-wrap": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "pilot-depth": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "pilot-roman": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "leap": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "percentile": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "windows": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "prefix": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "floor-root": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "runs": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "transpose": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "delta": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "path-map": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "csv": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "squares": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "directions": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "negative": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "render": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "gcd": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "palindrome": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "clamp": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "factorial": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "intersection": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "extension": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "duration": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "cartesian": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "checksum": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "histogram": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "overlap": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "rotate": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "escape": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "chunks": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "nearest": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    },
+    "unique": {
+      "reference": true,
+      "base_rejected": true,
+      "mutation_rejected": true,
+      "empty_rejected": true,
+      "tamper_rejected": true,
+      "outside_rejected": true
+    }
+  },
+  "failures": []
+}

@@ -642,7 +642,7 @@ def finish_review(result, keys, turn, schema, size):
     return result
 
 
-def joint_reviews(queue):
+def joint_reviews(queue, *, allow_split=True):
     """Split only between graphs. Each response key belongs to one exact patch."""
     while queue:
         manager = queue[0][0]
@@ -656,7 +656,7 @@ def joint_reviews(queue):
             try:
                 body, shape = render(candidate)
             except ValueError:
-                if members:
+                if members and allow_split:
                     break
                 raise
             prompt, schema, packets = body, shape, candidate

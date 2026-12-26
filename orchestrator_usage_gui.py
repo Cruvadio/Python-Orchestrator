@@ -184,6 +184,7 @@ class UsagePanel(ttk.Frame):
         self.link_button.pack(side='left')
         self.trial = ttk.Button(extra, text='Протокол 34…', command=self.select_protocol)
         self.trial.pack(side='left')
+        ttk.Button(extra, text='Автономность…', command=self.missions).pack(side='left')
         self.status = tk.StringVar(value='Нажмите «Сравнить» для чтения локальных журналов Codex.')
         ttk.Label(self, textvariable=self.status, wraplength=760).pack(fill='x', pady=4)
         self.dates = tk.StringVar()
@@ -224,6 +225,23 @@ class UsagePanel(ttk.Frame):
         self.tree.bind('<Double-1>', self.drill)
         self.info = tk.Text(ranks, height=7, width=50, wrap='word', state='disabled')
         self.info.pack(fill='x', pady=6)
+
+    def missions(self):
+        from orchestrator_outcomes import replay, view
+        name = filedialog.askopenfilename(parent=self, filetypes=[('JSON', '*.json')])
+        if not name:
+            return
+        try:
+            report = replay(json.loads(Path(name).read_text(encoding='utf8')))
+            text = view(report)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+            messagebox.showerror('Некорректный журнал', str(exc), parent=self)
+            return
+        window = tk.Toplevel(self)
+        window.title('Автономность и стоимость поручений')
+        body = tk.Text(window, width=104, height=28, wrap='word')
+        scrollable(window, body)
+        display(body, text)
 
     def select_protocol(self):
         name = None if self.protocol else filedialog.askdirectory(parent=self)

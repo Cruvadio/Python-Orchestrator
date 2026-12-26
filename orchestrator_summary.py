@@ -44,7 +44,7 @@ def graph_findings(result):
         if node['state'] == 'accepted':
             continue
         row = {k: node[k] for k in ('id', 'state', 'outcome', 'task_id',
-                                    'reason', 'recheck', 'quality', 'issues')
+                                    'reason', 'recheck', 'quality', 'issues', 'feedback')
                if k in node}
         for key in ('checks', 'regressions'):
             bad = {name: status for name, status in node.get(key, {}).items()
@@ -157,7 +157,7 @@ def response(state, compact=True, cursor=None):
         'checks': dict(statuses),
         'costs': {k: costs[k] for k in (
             'proxy_rub', 'cli_credits', 'worker_runs', 'worker_attempts', 'review_turns',
-            'cost_incomplete',
+            'cost_incomplete', 'flash_calls', 'flash_reserved_rub',
         ) if k in costs},
         'blockers': _blockers(state),
         'hidden': hidden,

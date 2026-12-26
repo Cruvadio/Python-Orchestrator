@@ -70,8 +70,58 @@ HIGH = {'dynamic_code', 'silent_exception', 'mutable_default',
         'digit_limit', 'unreadable_python', 'syntax_error'}
 
 
+def _len_shadowed(tree):
+    """Keep warnings when a length check might not use the builtin."""
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                and node.id == 'len'):
+            return True
+        if (isinstance(node, ast.alias)
+                and (node.asname or node.name.split('.')[0]) in ('len', '*')):
+            return True
+        if (getattr(node, 'arg', None) == 'len'
+                or getattr(node, 'name', None) == 'len'
+                or getattr(node, 'rest', None) == 'len'):
+            return True
+    return False
+
+
+def _bounded_calls(fn):
+    """Prove a bound only in the first, immediate expression of a true branch."""
+    for branch in ast.walk(fn):
+        if not isinstance(branch, ast.If):
+            continue
+        match branch.test:
+            case ast.Compare(
+                left=ast.Call(func=ast.Name(id='len'),
+                              args=[ast.Name(id=name)], keywords=[]),
+                ops=[ast.Eq() | ast.LtE() | ast.Lt()],
+                comparators=[ast.Constant(value=limit)],
+            ):
+                if type(limit) is not int or not 0 <= limit <= 640:
+                    continue
+            case _:
+                continue
+        # No propagation past assignments, calls, deferred execution or loops.
+        match branch.body[0]:
+            case ast.Return(value=value) | ast.Assign(value=value) | ast.AnnAssign(value=value):
+                pass
+            case ast.AugAssign(target=ast.Name(), value=value):
+                pass
+            case _:
+                continue
+        while isinstance(value, ast.BinOp):
+            value = value.left
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.func.id == 'int' and len(value.args) == 1
+                and isinstance(value.args[0], ast.Name)
+                and value.args[0].id == name and not value.keywords):
+            yield value
+
+
 def findings(tree):
     """Report only locations and rule IDs, never source or literal values."""
+    shadowed = _len_shadowed(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler):
             broad = node.type is None or (
@@ -85,7 +135,9 @@ def findings(tree):
             for arg in node.args.defaults + node.args.kw_defaults:
                 if isinstance(arg, (ast.Dict, ast.List, ast.Set)):
                     yield 'mutable_default', node
-            if (node.name != HELPER and integer_calls(node)
+            calls = integer_calls(node)
+            if (node.name != HELPER and calls
+                    and (shadowed or set(calls).difference(_bounded_calls(node)))
                     and any(isinstance(n, ast.Attribute)
                             and n.attr in ('fullmatch', 'isdigit', 'isdecimal')
                             for n in ast.walk(node))):

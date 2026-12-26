@@ -1,0 +1,249 @@
+{
+  "version": "orders-41-v4",
+  "source": "measured",
+  "model": "gpt-6.2-sol",
+  "effort": "medium",
+  "base": "9e5e2b65545639b576f268065458eea990063cfd",
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17",
+  "tests": "898fe5586e68e616cd37471cab28f19bbea5a4e6997a39b1f04056021bbc885f",
+  "plan": "695e753d4f7c6dac5bb28e72349187ce7c1a78495f06c2f06c1ca049c6fdc192",
+  "flash": "proxyapi/deepseek/deepseek-v4.1-flash-1214",
+  "workers": [
+    {
+      "file": "order01/amounts.py",
+      "rub": "0.074794",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "checks_failed",
+      "input": 219,
+      "output": 691,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order01/duplicates.py",
+      "rub": "0.0213624",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 128,
+      "status": "ready_for_review",
+      "input": 174,
+      "output": 200,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order02/amounts.py",
+      "rub": "0.0465324",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 128,
+      "status": "ready_for_review",
+      "input": 219,
+      "output": 440,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order02/duplicates.py",
+      "rub": "0.022224",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 174,
+      "output": 177,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order02/report.py",
+      "rub": "0.023112",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 162,
+      "output": 189,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order03/amounts.py",
+      "rub": "0.0430324",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 128,
+      "status": "ready_for_review",
+      "input": 219,
+      "output": 405,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order03/duplicates.py",
+      "rub": "0.0254624",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 128,
+      "status": "ready_for_review",
+      "input": 174,
+      "output": 241,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order03/report.py",
+      "rub": "0.026112",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 162,
+      "output": 219,
+      "reasoning": 0,
+      "rules": [
+        "broad_exception"
+      ]
+    }
+  ],
+  "reviews": 1,
+  "direct": {
+    "samples": [
+      {
+        "input_tokens": 12692,
+        "cached_input_tokens": 0,
+        "output_tokens": 798,
+        "reasoning_output_tokens": 160,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 20.021602,
+    "audit_seconds": 2.875,
+    "results": {
+      "order01": {
+        "patch_sha256": "2b6dcc3aec299a5a04541fa9565443d5dc97ad02af86fe119fbf37b57a11bb73",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order02": {
+        "patch_sha256": "d18b2fd64c1299d6bcda3fbad6e2713aa1fbaab5468f1082c2194e1a2ae984ae",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order03": {
+        "patch_sha256": "0a284fefe64cdd9a929ce8a1e94eb63b86bd94b15e5ff3a059bb78b6142cc025",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      }
+    },
+    "summary_bytes": 0
+  },
+  "experiment": {
+    "samples": [],
+    "review_samples": [
+      {
+        "input_tokens": 19197,
+        "cached_input_tokens": 0,
+        "output_tokens": 140,
+        "reasoning_output_tokens": 93,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "model_summary_bytes": 0,
+    "seconds": 31.423252,
+    "audit_seconds": 3.89,
+    "approval": "e38f99266ed68e5439c6154210494db0d64f8a7f31adc0b1ec40bb5f91070923",
+    "results": {
+      "order01": {
+        "partial": true,
+        "missing": [
+          "order01/amounts.py",
+          "order01/report.py"
+        ],
+        "patch_sha256": "35c58911efad34c1e11f48191fe80b46e60ebda513f45de07f180cc540b279d7",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ],
+        "status": "incomplete"
+      },
+      "order02": {
+        "patch_sha256": "65d540c41a7932eea8ba00507765b59b35e2c8c25a640357dbb4e9df152fda9c",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": [],
+        "status": "accepted"
+      },
+      "order03": {
+        "partial": true,
+        "missing": [],
+        "digits": "passed",
+        "patch_sha256": "1f655e90cd703723322f09abfc399e23f8b1015c46c71e1d073781eb55c332bf",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ],
+        "status": "needs_review"
+      }
+    }
+  }
+}

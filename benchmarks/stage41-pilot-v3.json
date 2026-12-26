@@ -1,0 +1,240 @@
+{
+  "version": "orders-41-v3",
+  "source": "measured",
+  "model": "gpt-6.2-sol",
+  "effort": "medium",
+  "base": "6247304c3204a13734fe7fda956008ff9d23d225",
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17",
+  "tests": "898fe5586e68e616cd37471cab28f19bbea5a4e6997a39b1f04056021bbc885f",
+  "plan": "474c08b8be3d4b821391607f4d8d9ac21a27a064b0afe2795b0c0a312c4f83b6",
+  "flash": "proxyapi/deepseek/deepseek-v4.1-flash-1214",
+  "workers": [
+    {
+      "file": "order01/amounts.py",
+      "rub": "0.024844",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 94,
+      "output": 224,
+      "reasoning": 0,
+      "rules": [
+        "digit_limit"
+      ]
+    },
+    {
+      "file": "order01/duplicates.py",
+      "rub": "0.023222",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 97,
+      "output": 207,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order02/amounts.py",
+      "rub": "0.045644",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "checks_failed",
+      "input": 94,
+      "output": 432,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order02/duplicates.py",
+      "rub": "0.026522",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 97,
+      "output": 240,
+      "reasoning": 0,
+      "rules": []
+    },
+    {
+      "file": "order03/amounts.py",
+      "rub": "0.041044",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 94,
+      "output": 386,
+      "reasoning": 0,
+      "rules": [
+        "digit_limit"
+      ]
+    },
+    {
+      "file": "order03/duplicates.py",
+      "rub": "0.021522",
+      "finish_reason": "stop",
+      "reasoning_effort": "none",
+      "max_tokens": 8192,
+      "reasoning_status": "zero",
+      "cached_input": 0,
+      "status": "ready_for_review",
+      "input": 97,
+      "output": 190,
+      "reasoning": 0,
+      "rules": []
+    }
+  ],
+  "reviews": 0,
+  "direct": {
+    "samples": [
+      {
+        "input_tokens": 12692,
+        "cached_input_tokens": 0,
+        "output_tokens": 880,
+        "reasoning_output_tokens": 231,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 21.812025,
+    "audit_seconds": 3.203,
+    "results": {
+      "order01": {
+        "patch_sha256": "71e10c4872b9b81e161e9f117e77dc4361743fc7db7197ab9dfb894fc1f9764b",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order02": {
+        "patch_sha256": "ca3337f4d2be903b81c1efb88edad20aa53160f5befc66c535767537481b3f6e",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order03": {
+        "patch_sha256": "23881881ff5464dc5a582360294eb8fcf382d2dabbfb3034f0af48c4db437d77",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      }
+    },
+    "summary_bytes": 0
+  },
+  "experiment": {
+    "samples": [
+      {
+        "input_tokens": 12429,
+        "cached_input_tokens": 0,
+        "output_tokens": 39,
+        "reasoning_output_tokens": 22,
+        "cache_write_input_tokens": 0
+      },
+      {
+        "input_tokens": 12482,
+        "cached_input_tokens": 0,
+        "output_tokens": 44,
+        "reasoning_output_tokens": 26,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 5.135799,
+    "audit_seconds": 4.688,
+    "results": {
+      "order01": {
+        "partial": true,
+        "missing": [
+          "order01/report.py"
+        ],
+        "digits": "failed",
+        "patch_sha256": "bf8348a6bf26711187a967e4c6ae12e26a818a9e41f7a95b9677617f51e1279e",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      },
+      "order02": {
+        "partial": true,
+        "missing": [
+          "order02/amounts.py",
+          "order02/report.py"
+        ],
+        "patch_sha256": "6a8b541660d9da5887e01bf1a0e1ef955a364bc6db25eee9abe12c507d56a504",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      },
+      "order03": {
+        "partial": true,
+        "missing": [
+          "order03/report.py"
+        ],
+        "digits": "failed",
+        "patch_sha256": "b1809c2a4142e900453696b36d2a0f0ac50ee6b028f524b91978bfded4e334e5",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      }
+    },
+    "summary_bytes": 1988,
+    "model_summary_bytes": 0,
+    "elapsed_seconds": 21.055249,
+    "stop_seconds": 5.30284,
+    "wall_seconds": 130.424813,
+    "dispatch_prompt_sha256": "7be81b16d4da6b59d8d76c715353afb34e4da99fb77c61e6d2620aaac3d5d94a",
+    "tool_seconds": 15.900437
+  }
+}

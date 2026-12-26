@@ -1,0 +1,238 @@
+{
+  "version": "orders-41-v2",
+  "source": "measured",
+  "model": "gpt-6.2-sol",
+  "effort": "medium",
+  "base": "6247304c3204a13734fe7fda956008ff9d23d225",
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17",
+  "tests": "898fe5586e68e616cd37471cab28f19bbea5a4e6997a39b1f04056021bbc885f",
+  "plan": "ca38ba0a80d65dbe0963b9822e172a5e1ab3022cbe975d169f5a10937c5a8a01",
+  "flash": "proxyapi/deepseek/deepseek-v4.1-flash-1214",
+  "workers": [
+    {
+      "file": "order01/amounts.py",
+      "rub": "0.14302",
+      "finish_reason": "stop",
+      "reasoning_effort": "minimal",
+      "max_tokens": 3072,
+      "status": "ready_for_review",
+      "input": 120,
+      "output": 1399,
+      "reasoning": 1126,
+      "rules": []
+    },
+    {
+      "file": "order01/duplicates.py",
+      "rub": "0.126998",
+      "finish_reason": "stop",
+      "reasoning_effort": "minimal",
+      "max_tokens": 2048,
+      "status": "ready_for_review",
+      "input": 123,
+      "output": 1238,
+      "reasoning": 1063,
+      "rules": []
+    },
+    {
+      "file": "order01/report.py",
+      "rub": "0.208752",
+      "finish_reason": "length",
+      "reasoning_effort": "minimal",
+      "max_tokens": 2048,
+      "status": "worker_failed",
+      "input": 152,
+      "output": 2048,
+      "reasoning": 2048,
+      "rules": []
+    },
+    {
+      "file": "order02/amounts.py",
+      "rub": "0.19222",
+      "finish_reason": "stop",
+      "reasoning_effort": "minimal",
+      "max_tokens": 3072,
+      "status": "ready_for_review",
+      "input": 120,
+      "output": 1891,
+      "reasoning": 1505,
+      "rules": []
+    },
+    {
+      "file": "order02/duplicates.py",
+      "rub": "0.146298",
+      "finish_reason": "stop",
+      "reasoning_effort": "minimal",
+      "max_tokens": 2048,
+      "status": "ready_for_review",
+      "input": 123,
+      "output": 1431,
+      "reasoning": 1234,
+      "rules": []
+    },
+    {
+      "file": "order02/report.py",
+      "rub": "0.2055904",
+      "finish_reason": "length",
+      "reasoning_effort": "minimal",
+      "max_tokens": 2048,
+      "status": "worker_failed",
+      "input": 152,
+      "output": 2048,
+      "reasoning": 2048,
+      "rules": []
+    },
+    {
+      "file": "order03/amounts.py",
+      "rub": "0.31032",
+      "finish_reason": "length",
+      "reasoning_effort": "minimal",
+      "max_tokens": 3072,
+      "status": "worker_failed",
+      "input": 120,
+      "output": 3072,
+      "reasoning": 3072,
+      "rules": []
+    },
+    {
+      "file": "order03/duplicates.py",
+      "rub": "0.158798",
+      "finish_reason": "stop",
+      "reasoning_effort": "minimal",
+      "max_tokens": 2048,
+      "status": "ready_for_review",
+      "input": 123,
+      "output": 1556,
+      "reasoning": 1364,
+      "rules": []
+    }
+  ],
+  "reviews": 0,
+  "direct": {
+    "samples": [
+      {
+        "input_tokens": 15552,
+        "cached_input_tokens": 0,
+        "output_tokens": 833,
+        "reasoning_output_tokens": 208,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 21.816613,
+    "audit_seconds": 2.907,
+    "results": {
+      "order01": {
+        "patch_sha256": "356f2bcc6ee548e851d01e4f41caf8a51ba1324d4b88ef1e3bbfae659b719f2f",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order02": {
+        "patch_sha256": "8adcded43b932a1dfcf98bee66ddba30144b347b21b167295cfded36efd9c445",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order03": {
+        "patch_sha256": "b45b322626df03ecb0dd92068b45669ff62720df87185bc99dbec86ab5512eab",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      }
+    },
+    "summary_bytes": 0
+  },
+  "experiment": {
+    "samples": [
+      {
+        "input_tokens": 15305,
+        "cached_input_tokens": 0,
+        "output_tokens": 16,
+        "reasoning_output_tokens": 0,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 4.79483,
+    "audit_seconds": 4.234,
+    "results": {
+      "order01": {
+        "partial": true,
+        "missing": [
+          "order01/report.py"
+        ],
+        "digits": "passed",
+        "patch_sha256": "8f12f78ac57be7c90ced610fa8ea4609c7b214449ada64e4a859ec2c8ebcd035",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      },
+      "order02": {
+        "partial": true,
+        "missing": [
+          "order02/report.py"
+        ],
+        "digits": "passed",
+        "patch_sha256": "9dcc1339203ce2b55d4f929fa3d749cf670ba08118638fb0e9430274aa877198",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      },
+      "order03": {
+        "partial": true,
+        "missing": [
+          "order03/amounts.py",
+          "order03/report.py"
+        ],
+        "patch_sha256": "e86bf4f22d8ae892c4a8fdbc5ed8abf38856fa0fe30312044e2a6b2c7dd2fae3",
+        "file_scope": true,
+        "exit_codes": [
+          1,
+          1
+        ],
+        "independent_tests": false,
+        "no_regressions": false,
+        "accepted": false,
+        "blockers": [
+          "acceptance"
+        ]
+      }
+    },
+    "summary_bytes": 1803,
+    "model_summary_bytes": 0,
+    "elapsed_seconds": 45.693914,
+    "tool_seconds": 40.87435
+  }
+}

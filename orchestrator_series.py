@@ -1,6 +1,7 @@
 """Durable, single-owner orchestration of graph waves and local checks."""
 
 import asyncio
+from copy import deepcopy
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -45,6 +46,8 @@ class Limits(BaseModel):
     max_parallel: int = Field(default=2, ge=1, le=8)
     timeout_seconds: int = Field(default=3600, ge=1, le=86400)
     auto_repair: bool = False
+    single_review_per_wave: bool = False
+    review_credit_threshold: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 def fingerprint(data):
@@ -211,6 +214,16 @@ class Operations:
         if limits.auto_repair and not limits.max_cli_calls:
             raise ValueError('Repair requires an authorized review budget')
         items = ordered([SeriesItem(**s) for s in request['items']])
+        if limits.review_credit_threshold is not None and not limits.single_review_per_wave:
+            raise ValueError('A post-response threshold requires one review per wave')
+        if limits.single_review_per_wave:
+            reviewer = settings.get('reviewer', {})
+            batch_size = reviewer.get('batch_size', 8)
+            if (reviewer.get('joint') is not True or limits.auto_repair
+                    or any(item.depends_on for item in items)
+                    or type(batch_size) is not int or not limits.max_parallel <= batch_size <= 32
+                    or limits.max_cli_calls * limits.max_parallel < len(items)):
+                raise ValueError('Incompatible single-review wave limits')
         graphs = {}
         for item in items:
             graph, options = self.prepare(item, plan['repo'], base)
@@ -220,6 +233,19 @@ class Operations:
         common = automation(settings)
         cap = min(rules['task_usd'], common['task_usd'])
         reserve = Decimal(str(cap)) * Decimal(str(common['rub_per_usd']))
+        isolation = entry.get('isolation') or {}
+        if 'flash_budget' in isolation:
+            from orchestrator_flash_budget import Policy, preflight
+            policy = Policy(**isolation['flash_budget'])
+            sizes = [len(g['plan']['groups']) for g in graphs.values()]
+            if (isolation.get('check_feedback') is not True
+                    or any(g['options']['model'] != policy.model for g in graphs.values())
+                    or sum(sizes) > limits.max_worker_runs
+                    or (limits.auto_repair and not policy.repairs)):
+                raise ValueError('Incompatible per-request Flash plan')
+            preflight(self.config, settings, request['repo'], policy, sizes, limits.budget_rub)
+            plan['flash_budget'] = policy.model_dump()
+            reserve = Decimal(0)
         plan.update(graphs=graphs, reserve_rub=str(reserve),
                     attempts_per_worker=rules['attempts'],
                     reviewer=settings.get('reviewer', {}).get(
@@ -297,6 +323,26 @@ class Coordinator:
             raise Stopped('configuration_changed')
         return settings, entry, path
 
+    def review_binding(self, graph):
+        """One private session for independent, pre-authorized graphs of this series."""
+        self.guard()
+        if (graph['options'].get('series_id') != self.key
+                or graph['repo'] != self.plan['repo']
+                or graph['base_ref'] != self.plan['base_ref']):
+            raise Stopped('review_scope_changed')
+        files = sorted(path for item in self.plan['items'] for path in item['files'])
+        matched = [name for name, row in self.state['graphs'].items()
+                   if row.get('graph_id') == graph['graph_id']]
+        if len(matched) != 1:
+            raise Stopped('review_scope_changed')
+        spec = self.plan['graphs'][matched[0]]
+        if (graph['options'] != dict(spec['options'], series_id=self.key,
+                                     head=self.plan['base_ref'])
+                or [(n['id'], n['files'], n['depends_on']) for n in graph['groups']]
+                != [(n['id'], n['files'], n['depends_on']) for n in spec['plan']['groups']]):
+            raise Stopped('review_scope_changed')
+        return files, fingerprint([self.key, self.plan])
+
     async def workflow(self):
         settings, entry, repo = self.guard()
         check = workflow_plan(entry, self.plan['name'])
@@ -352,17 +398,40 @@ class Coordinator:
                 if run.get('task_id')
             ]
         self.state['costs'] = costs(paths)
+        if 'flash_budget' in self.plan:
+            from orchestrator_flash_budget import read_ledger
+            entries = [r for r in read_ledger(self.ops.config).values()
+                       if r.get('series') == self.key]
+            usage = self.state['costs']
+            usage['flash_calls'] = sum(any(e['state'] == 'sent' for e in r['events'])
+                                       for r in entries)
+            usage['flash_reserved_rub'] = str(sum(
+                (Decimal(r['rub']) for r in entries if r['reserved']), Decimal(0)))
+            if any(r['reserved'] for r in entries):
+                usage['cost_incomplete'] = True
         if self.state.get('uncertain_call'):
             self.state['costs']['cost_incomplete'] = True
 
     def reserve(self, count, cli=0):
-        self.guard()
+        guarded = self.guard()
         usage = self.state['costs']
         if usage.get('cost_incomplete'):
             raise Stopped('cost_unknown')
+        threshold = self.limits.get('review_credit_threshold')
+        if threshold is not None and usage.get('cli_credits', 0) >= threshold:
+            raise Stopped('budget_exhausted')
         total = Decimal(str(usage.get('proxy_rub', 0)))
         reserve = Decimal(self.plan['reserve_rub']) * count
-        if (total + reserve > Decimal(str(self.limits['budget_rub']))
+        if 'flash_budget' in self.plan:
+            from orchestrator_flash_budget import Denied, Policy, preflight
+            try:
+                preflight(self.ops.config, guarded[0], self.plan['repo'],
+                          Policy(**self.plan['flash_budget']), [1] * count,
+                          self.limits['budget_rub'], series_id=self.key)
+            except Denied as exc:
+                raise Stopped('budget_exhausted') from exc
+        if (('flash_budget' not in self.plan
+             and total + reserve > Decimal(str(self.limits['budget_rub'])))
                 or usage.get('worker_runs', 0) + count
                 > self.limits['max_worker_runs']
                 or self.state['cli_reserved'] + cli
@@ -403,7 +472,7 @@ class Coordinator:
     def create(self, key):
         spec = self.plan['graphs'][key]
         base = self.base_for(key)
-        plan = dict(spec['plan'], base_ref=base)
+        plan = dict(deepcopy(spec['plan']), base_ref=base)
         options = dict(spec['options'], series_id=self.key,
                        head=self.plan['base_ref'])
         graph_id = self.graphs.create(plan, options, 1)
@@ -522,8 +591,9 @@ class Coordinator:
             usage = self.state['costs']
             left = (Decimal(str(self.limits['budget_rub']))
                     - Decimal(str(usage.get('proxy_rub', 0))))
-            slots = min(int(left / cap), self.limits['max_worker_runs']
-                        - usage.get('worker_runs', 0))
+            slots = self.limits['max_worker_runs'] - usage.get('worker_runs', 0)
+            if 'flash_budget' not in self.plan:
+                slots = min(int(left / cap), slots)
             batch = []
             for key in ready[:self.limits['max_parallel']]:
                 size = len(specs[key]['plan']['groups'])

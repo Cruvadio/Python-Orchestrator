@@ -1,0 +1,77 @@
+{
+  "source": "measured",
+  "version": "orders-41-v3",
+  "plan": "474c08b8be3d4b821391607f4d8d9ac21a27a064b0afe2795b0c0a312c4f83b6",
+  "model": "gpt-6.2-sol",
+  "effort": "medium",
+  "tests": "898fe5586e68e616cd37471cab28f19bbea5a4e6997a39b1f04056021bbc885f",
+  "image": "sha256:41daba15f963fe4a5b5f7be151132965c117da9fa3000fb2af7072717bbfef17",
+  "base": "6247304c3204a13734fe7fda956008ff9d23d225",
+  "decision": "stop",
+  "calls": 0,
+  "reviews": 0,
+  "rub": "0",
+  "direct": {
+    "samples": [
+      {
+        "input_tokens": 12692,
+        "cached_input_tokens": 0,
+        "output_tokens": 880,
+        "reasoning_output_tokens": 231,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 21.812025,
+    "results": {
+      "order01": {
+        "patch_sha256": "71e10c4872b9b81e161e9f117e77dc4361743fc7db7197ab9dfb894fc1f9764b",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order02": {
+        "patch_sha256": "ca3337f4d2be903b81c1efb88edad20aa53160f5befc66c535767537481b3f6e",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      },
+      "order03": {
+        "patch_sha256": "23881881ff5464dc5a582360294eb8fcf382d2dabbfb3034f0af48c4db437d77",
+        "file_scope": true,
+        "exit_codes": [
+          0,
+          0
+        ],
+        "independent_tests": true,
+        "no_regressions": true,
+        "accepted": true,
+        "blockers": []
+      }
+    },
+    "audit_seconds": 3.203
+  },
+  "experiment": {
+    "samples": [
+      {
+        "input_tokens": 12429,
+        "cached_input_tokens": 0,
+        "output_tokens": 39,
+        "reasoning_output_tokens": 22,
+        "cache_write_input_tokens": 0
+      }
+    ],
+    "seconds": 5.30284
+  }
+}

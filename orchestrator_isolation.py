@@ -16,6 +16,9 @@ class DockerIsolation:
             'image', 'python-orchestrator-isolation:local',
         )
         self.run_process = runner
+        self.orders_benchmark = settings.get('orders_single_completion') is True
+        self.retry_context = None
+        self.flash_budget = None
 
     def docker(self, *args, check=True):
         result = subprocess.run(
@@ -66,6 +69,15 @@ class DockerIsolation:
 
     def run_worker(self, worktree, files, prompt, model, key, policy, run_dir,
                    events, errors, limit, env, cancelled):
+        if self.orders_benchmark:
+            from benchmarks.stage41_flash import run
+            options = {}
+            if self.retry_context is not None:
+                options['retry'] = self.retry_context
+            if self.flash_budget:
+                options['budget'] = self.flash_budget
+            return run(worktree, files, model, key, events, limit, cancelled,
+                       getattr(self, 'remaining', None), **options)
         args = (worktree, files, prompt, model, key, policy, run_dir,
                 events, errors, limit, env, cancelled)
         if not model.startswith('ollama/'):
@@ -135,12 +147,16 @@ class DockerIsolation:
                 mount = f'type=volume,source={volume},target=/relay'
                 extra_mount = []
                 budget = []
-                if local or hasattr(self, 'remaining'):
+                if local or hasattr(self, 'remaining') or self.flash_budget:
                     script = Path(__file__).parent / 'isolation' / 'relay.py'
                     extra_mount = ['--mount', self.bind(
                         script, '/opt/orchestrator/relay.py', readonly=True,
                     )]
-                    budget = ['ollama'] if local else [str(self.remaining)]
+                    if self.flash_budget:
+                        budget = ['per_request', self.flash_budget.effort,
+                                  str(self.flash_budget.policy.max_output)]
+                    else:
+                        budget = ['ollama'] if local else [str(self.remaining)]
                 args = [
                     *self.container(broker, 'bridge'), '--user', '0:0',
                     '-i', '--mount', mount, *extra_mount, self.image, 'python',
@@ -150,10 +166,18 @@ class DockerIsolation:
                 with usage_log.open('wb') as stdout:
                     with broker_log.open('wb') as stderr:
                         relay = subprocess.Popen(
-                            args, stdin=subprocess.PIPE, stdout=stdout,
+                            args, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE if self.flash_budget else stdout,
                             stderr=stderr,
                         )
+                watcher = None
                 try:
+                    if self.flash_budget:
+                        from threading import Thread
+                        from orchestrator_flash_budget import monitor
+                        watcher = Thread(target=monitor,
+                                         args=(relay, usage_log, self.flash_budget))
+                        watcher.start()
                     if not local:
                         relay.stdin.write(key.encode('utf-8') + b'\n')
                         relay.stdin.flush()
@@ -183,6 +207,12 @@ class DockerIsolation:
                 finally:
                     self.docker('rm', '-f', name, check=False)
                     self.docker('rm', '-f', broker, check=False)
+                    if watcher:
+                        watcher.join(timeout=10)
+                        if watcher.is_alive():
+                            relay.kill()
+                            watcher.join()
+                        relay.stdout.close()
                     relay.stdin.close()
                     try:
                         relay.wait(timeout=10)
