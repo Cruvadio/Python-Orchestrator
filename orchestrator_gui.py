@@ -1,20 +1,19 @@
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime
 import json
 import os
-from pathlib import Path
-from queue import Empty, Queue
 import subprocess
 import sys
-from threading import Event, Thread
 import tkinter as tk
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 from tkinter import filedialog, font, messagebox, ttk
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from orchestrator_usage_gui import UsagePanel
 
 from orchestrator import (
     PROVIDERS,
@@ -30,11 +29,13 @@ from orchestrator import (
     remove_repository,
     repository_files,
     run_environment,
-    save_models,
     save_automation,
+    save_models,
     save_worker_files,
     strings,
 )
+from orchestrator_ui import BOLD, Workspace, check_list
+from orchestrator_usage_gui import UsagePanel
 
 
 def parse_checks(text):
@@ -259,7 +260,15 @@ def scroll_text(parent, **options):
     field.grid(row=0, column=0, sticky='nsew')
     scroll = ttk.Scrollbar(frame, orient='vertical', command=field.yview)
     scroll.grid(row=0, column=1, sticky='ns')
-    field.configure(yscrollcommand=scroll.set)
+
+    def update_scroll(first, last):
+        scroll.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            scroll.grid_remove()
+        else:
+            scroll.grid()
+
+    field.configure(yscrollcommand=update_scroll)
     if options.get('wrap') == 'none':
         horizontal = ttk.Scrollbar(frame, orient='horizontal',
                                    command=field.xview)
@@ -317,7 +326,7 @@ class FileSelectionDialog:
         ttk.Button(buttons, text='По настройкам репозитория',
                    command=lambda: self.finish(None)).pack(side='left')
         self.save = ttk.Button(
-            buttons, text='Применить',
+            buttons, text='Применить', style='Primary.TButton',
             command=lambda: self.finish(list(self.selected)),
         )
         self.save.pack(side='right')
@@ -547,7 +556,7 @@ class AutomationPanel(ttk.Frame):
                  'Лимиты действуют для автоматических задач. Курс задаётся '
                  'вручную. Последний запрос может превысить остаток.',
         ).grid(row=6, column=0, columnspan=4, sticky='w', pady=10)
-        ttk.Button(self, text='Сохранить правила', command=self.save).grid(
+        ttk.Button(self, text='Сохранить правила', style='Primary.TButton', command=self.save).grid(
             row=7, column=0, sticky='w',
         )
         ttk.Button(self, text='Обновить', command=self.load).grid(
@@ -715,27 +724,11 @@ class OrchestratorWindow:
         self.active_baseline = False
         self.chosen_files = None
         self.chosen_ref = None
-        root.title('Python Orchestrator')
-        root.geometry('1040x760')
-        root.minsize(820, 700)
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
-        layout = ttk.Frame(root, padding=18)
-        layout.grid(sticky='nsew')
-        layout.columnconfigure(0, weight=1)
-        layout.rowconfigure(2, weight=1)
-
-        title_font = font.nametofont('TkDefaultFont').copy()
-        title_font.configure(size=18, weight='bold')
-        self.title_font = title_font
-        ttk.Label(layout, text='Оркестратор задач', font=title_font).grid(
-            row=0, column=0, sticky='w', pady=(0, 10),
-        )
-
-        tabs = ttk.Notebook(layout)
-        tabs.grid(row=2, column=0, sticky='nsew', pady=(12, 0))
+        tabs = self.pages = Workspace(root)
+        self.title_font = font.nametofont('TkDefaultFont').copy()
+        self.title_font.configure(size=18, weight='bold')
+        manual = self.task_form(tabs)
         settings = ttk.Frame(tabs, padding=16)
-        tabs.add(settings, text='Настройки Codex')
         settings.columnconfigure(1, weight=1)
         ttk.Label(settings, text='Модель по умолчанию').grid(
             row=0, column=0, sticky='w',
@@ -777,7 +770,7 @@ class OrchestratorWindow:
             settings, variable=self.mcp_baseline,
             text='Перед задачами из Codex запускать базовые проверки',
         ).grid(row=4, column=1, sticky='w', padx=8, pady=8)
-        ttk.Button(settings, text='Сохранить настройки',
+        ttk.Button(settings, text='Сохранить настройки', style='Primary.TButton',
                    command=self.save_settings).grid(
             row=5, column=1, sticky='w', padx=8, pady=8,
         )
@@ -790,124 +783,19 @@ class OrchestratorWindow:
                  'Codex читает сохранённые настройки при отправке задачи.',
         ).grid(row=7, column=0, columnspan=3, sticky='w', pady=8)
 
-        form = ttk.LabelFrame(layout, text='Репозиторий', padding=10)
-        form.grid(row=1, column=0, sticky='ew')
-        form.columnconfigure(1, weight=1)
-        ttk.Label(form, text='Репозиторий').grid(row=0, column=0, sticky='w')
-        self.repo = ttk.Combobox(form, state='readonly',
-                                 values=list(self.repositories))
-        if self.repositories:
-            self.repo.current(0)
-        self.repo.grid(row=0, column=1, sticky='ew', padx=8)
-        self.repo.bind('<<ComboboxSelected>>', self.refresh_checks)
-        repo_actions = ttk.Frame(form)
-        repo_actions.grid(row=0, column=2, sticky='e')
-        ttk.Button(repo_actions, text='Добавить репозиторий',
-                   command=self.repository_dialog).pack(side='left')
-        self.edit_repo = ttk.Button(repo_actions, text='Редактировать',
-                                    command=self.edit_repository)
-        self.edit_repo.pack(side='left', padx=4)
-        self.delete_repo = ttk.Button(repo_actions, text='Удалить',
-                                      command=self.delete_repository)
-        self.delete_repo.pack(side='left')
-        ttk.Label(form, text='Git ref').grid(row=0, column=3, sticky='e',
-                                            padx=(8, 0))
-        self.base_ref = tk.StringVar(value='HEAD')
-        self.base = ttk.Entry(form, width=17, textvariable=self.base_ref)
-        self.base.grid(row=0, column=4, sticky='e', padx=(6, 0))
-        ttk.Label(form, text='Проверки').grid(row=1, column=0, sticky='w')
-        self.checks_frame = ttk.Frame(form)
-        self.checks_frame.grid(row=1, column=1, columnspan=4, sticky='w',
-                               padx=8, pady=6)
-        ttk.Label(form, text='Файлы модели').grid(row=2, column=0, sticky='w')
-        scope = ttk.Frame(form)
-        scope.grid(row=2, column=1, columnspan=4, sticky='ew', padx=8)
-        self.choose_files = ttk.Button(scope, text='Выбрать файлы…',
-                                       command=self.select_files)
-        self.choose_files.pack(side='left')
-        self.file_summary = ttk.Label(scope)
-        self.file_summary.pack(side='left', padx=8)
-        ttk.Button(scope, text='Сохранить файлы для Codex',
-                   command=self.save_scope).pack(side='right')
-        self.base_ref.trace_add('write', lambda *_: self.reset_files())
-        self.refresh_checks()
-        manual = ttk.Frame(tabs, padding=10)
-        tabs.add(manual, text='Запуск')
-        form = ttk.Frame(manual)
-        form.pack(fill='x')
-        form.columnconfigure(1, weight=1)
-        ttk.Label(form, text='Модель задачи').grid(row=0, column=0, sticky='w')
-        self.model = ttk.Combobox(form, values=self.models, state='readonly')
-        self.model.current(0)
-        self.model.grid(row=0, column=1, sticky='ew', padx=8)
-        self.mode = ttk.Combobox(
-            form, values=['Вручную', 'Авто', 'Только локально'],
-            state='readonly', width=18,
-        )
-        self.mode.current(0)
-        self.mode.grid(row=0, column=2, sticky='w')
-        ttk.Label(form, text='Тип задачи').grid(row=1, column=0, sticky='w')
-        self.task_kind = ttk.Combobox(
-            form, state='disabled', values=[
-                'unit_test', 'crud', 'null_handling', 'sql', 'small_fix',
-                'refactor', 'traceback_fix', 'integration', 'other',
-            ],
-        )
-        self.task_kind.grid(row=1, column=1, sticky='ew', padx=8, pady=4)
-        self.risk = ttk.Combobox(form, state='disabled', width=18,
-                                 values=['low', 'medium', 'high'])
-        self.risk.grid(row=1, column=2, sticky='w')
-        self.risk.set('Риск')
-        self.complexity = ttk.Combobox(
-            form, state='disabled', width=14,
-            values=['auto', 'small', 'medium', 'large'],
-        )
-        self.complexity.grid(row=1, column=3, sticky='w', padx=4)
-        self.complexity.set('Сложность')
-        self.route_label = ttk.Label(form, text='', wraplength=560)
-        self.route_label.grid(row=2, column=1, columnspan=4, sticky='w')
-        self.mode.bind('<<ComboboxSelected>>', self.change_mode)
-        for row, label, name, height in (
-            (3, 'Что изменить', 'goal', 3),
-            (4, 'Критерии приёмки\nПо одному на строку', 'acceptance', 3),
-        ):
-            ttk.Label(form, text=label).grid(row=row, column=0,
-                                            sticky='nw', pady=4)
-            box, field = scroll_text(form, height=height, wrap='word',
-                                     font='TkDefaultFont', padx=5, pady=4)
-            box.grid(row=row, column=1, columnspan=4, sticky='ew',
-                     padx=(8, 0), pady=4)
-            setattr(self, name, field)
-        self.baseline = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            form, variable=self.baseline,
-            text='Сначала проверить исходный коммит',
-        ).grid(row=5, column=1, columnspan=4, sticky='w', padx=8)
-
-        action = ttk.Frame(manual)
-        action.pack(fill='x', pady=10)
-        action.columnconfigure(2, weight=1)
-        self.submit = ttk.Button(action, text='Запустить задачу',
-                                 command=self.start)
-        self.submit.grid(row=0, column=0, sticky='w')
-        self.cancel = ttk.Button(action, text='Отменить', state='disabled',
-                                 command=self.cancel_run)
-        self.cancel.grid(row=0, column=1, sticky='w', padx=(6, 0))
-        self.status = ttk.Label(action, text='Готово к запуску')
-        self.status.grid(row=0, column=2, sticky='w', padx=12)
-        self.progress = ttk.Label(action)
-        self.progress.grid(row=1, column=0, columnspan=3, sticky='w',
-                           pady=(5, 0))
-
         results_area = ttk.Panedwindow(tabs, orient='horizontal')
-        tabs.insert(1, results_area, text='История и результаты')
         self.automation = AutomationPanel(tabs, self.config_path)
-        tabs.insert(1, self.automation, text='Автоматизация')
         self.statistics = StatisticsPanel(tabs, self)
-        tabs.insert(2, self.statistics, text='Статистика')
-        tabs.add(SeriesPanel(tabs, self.config_path), text='Серии и проверки')
-        tabs.add(UsagePanel(tabs, self.config_path), text='Расходы Codex')
-        history = ttk.LabelFrame(results_area, text='История задач', padding=6)
+        tabs.navigate((
+            (manual, 'Новая задача'),
+            (results_area, 'История и результаты'),
+            (SeriesPanel(tabs, self.config_path), 'Серии и проверки'),
+            (self.statistics, 'Статистика'),
+            (UsagePanel(tabs, self.config_path), 'Расходы Codex'),
+            (self.automation, 'Автоматизация'),
+            (settings, 'Настройки Codex'),
+        ))
+        history = ttk.Frame(results_area, padding=8)
         history.columnconfigure(0, weight=1)
         history.rowconfigure(0, weight=1)
         results_area.add(history, weight=2)
@@ -937,7 +825,7 @@ class OrchestratorWindow:
             command=lambda: self.load_history(self.history_offset),
         )
         self.more_history.pack(side='left', padx=4)
-        self.history_status = ttk.Label(history_actions)
+        self.history_status = ttk.Label(history_actions, style='Muted.TLabel', wraplength=135)
         self.history_status.pack(side='left', padx=6)
         self.review_actions = ttk.Frame(history)
         self.review_actions.grid(row=2, column=0, columnspan=2, sticky='w')
@@ -955,13 +843,150 @@ class OrchestratorWindow:
         tabs = (('Тесты и отчёт', 'output'), ('Итоговый diff', 'diff'))
         for label, name in tabs:
             pane, field = scroll_text(
-                self.results, state='disabled', wrap='none', height=8,
+                self.results, state='disabled', wrap='none', height=8, width=48,
                 font='TkFixedFont', padx=8, pady=8,
             )
             self.results.add(pane, text=label)
             setattr(self, name, field)
+        self.replace(self.output, 'Выберите задачу в истории, чтобы открыть отчёт.')
         root.after(100, self.handle_events)
         root.after_idle(self.load_history)
+
+    def task_form(self, parent):
+        manual = ttk.Frame(parent, style='Page.TFrame')
+        manual.rowconfigure(0, weight=1)
+        manual.columnconfigure(0, weight=1)
+        editor = ttk.Frame(manual, padding=20)
+        editor.grid(row=0, column=0, sticky='nsew', padx=(0, 16))
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(1, weight=3)
+        editor.rowconfigure(3, weight=2)
+        for row, title, name in (
+            (0, 'Что изменить', 'goal'), (2, 'Критерии приёмки', 'acceptance'),
+        ):
+            header = ttk.Frame(editor)
+            header.grid(row=row, column=0, sticky='ew', pady=(0 if row == 0 else 16, 8))
+            ttk.Label(header, text=title, style='Heading.TLabel').pack(side='left')
+            if name == 'acceptance':
+                ttk.Label(header, text='По одному на строку',
+                          style='Muted.TLabel').pack(side='right')
+            box, field = scroll_text(editor, height=2, width=20, wrap='word',
+                                     font='TkDefaultFont', padx=12, pady=10,
+                                     undo=True, spacing3=3)
+            box.grid(row=row + 1, column=0, sticky='nsew')
+            setattr(self, name, field)
+
+        model = ttk.Frame(editor)
+        model.grid(row=4, column=0, sticky='ew', pady=(16, 0))
+        model.columnconfigure(1, weight=1)
+        ttk.Label(model, text='Режим', font=BOLD).grid(row=0, column=0, sticky='w')
+        self.mode = ttk.Combobox(
+            model, values=['Вручную', 'Авто', 'Только локально'],
+            state='readonly', width=16,
+        )
+        self.mode.current(0)
+        self.mode.grid(row=1, column=0, padx=(0, 12), pady=(6, 0))
+        self.mode.bind('<<ComboboxSelected>>', self.change_mode)
+        ttk.Label(model, text='Модель задачи', font=BOLD).grid(row=0, column=1, sticky='w')
+        self.model = ttk.Combobox(model, values=self.models, state='readonly', width=15)
+        self.model.current(0)
+        self.model.grid(row=1, column=1, sticky='ew', pady=(6, 0))
+
+        self.routing = ttk.Frame(editor)
+        self.routing.grid(row=5, column=0, sticky='ew', pady=(10, 0))
+        self.routing.columnconfigure(0, weight=1)
+        self.task_kind = ttk.Combobox(
+            self.routing, state='readonly', width=13, values=[
+                'unit_test', 'crud', 'null_handling', 'sql', 'small_fix',
+                'refactor', 'traceback_fix', 'integration', 'other',
+            ],
+        )
+        self.task_kind.set('Тип задачи')
+        self.task_kind.grid(row=0, column=0, sticky='ew')
+        self.risk = ttk.Combobox(self.routing, state='readonly', width=10,
+                                 values=['low', 'medium', 'high'])
+        self.risk.grid(row=0, column=1, padx=8)
+        self.risk.set('Риск')
+        self.complexity = ttk.Combobox(
+            self.routing, state='readonly', width=12,
+            values=['auto', 'small', 'medium', 'large'],
+        )
+        self.complexity.grid(row=0, column=2)
+        self.complexity.set('Сложность')
+        self.route_label = ttk.Label(self.routing, style='Muted.TLabel', wraplength=420)
+        self.route_label.grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        self.routing.grid_remove()
+
+        panel = ttk.Frame(manual, padding=(18, 20))
+        panel.grid(row=0, column=1, sticky='nsew')
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(7, weight=1)
+        ttk.Label(panel, text='Репозиторий', style='Heading.TLabel').grid(
+            row=0, column=0, sticky='w',
+        )
+        repo_actions = ttk.Frame(panel)
+        repo_actions.grid(row=0, column=1, sticky='e')
+        ttk.Button(repo_actions, text='+ Добавить', style='Link.TButton',
+                   command=self.repository_dialog).pack(side='right')
+        self.repo = ttk.Combobox(panel, state='readonly', width=32,
+                                 values=list(self.repositories))
+        if self.repositories:
+            self.repo.current(0)
+        self.repo.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 2))
+        self.repo.bind('<<ComboboxSelected>>', self.refresh_checks)
+        self.edit_repo = ttk.Button(panel, text='Редактировать', style='Link.TButton',
+                                    command=self.edit_repository)
+        self.edit_repo.grid(row=2, column=0, sticky='w')
+        self.delete_repo = ttk.Button(panel, text='Удалить', style='Danger.TButton',
+                                      command=self.delete_repository)
+        self.delete_repo.grid(row=2, column=1, sticky='e')
+        ref = ttk.Frame(panel)
+        ref.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(12, 0))
+        ttk.Label(ref, text='Git ref', font=BOLD).pack(side='left', padx=(0, 12))
+        self.base_ref = tk.StringVar(value='HEAD')
+        self.base = ttk.Entry(ref, width=12, textvariable=self.base_ref)
+        self.base.pack(side='left', fill='x', expand=True)
+        for row in (4, 9):
+            ttk.Frame(panel, height=1, style='Border.TFrame').grid(
+                row=row, column=0, columnspan=2, sticky='ew', pady=16,
+            )
+        ttk.Label(panel, text='Проверки', style='Heading.TLabel').grid(
+            row=5, column=0, columnspan=2, sticky='w', pady=(0, 6),
+        )
+        self.checks_frame = check_list(panel, row=7)
+        self.baseline = tk.BooleanVar(value=True)
+        self.required_baseline = tk.BooleanVar(value=True)
+        self.baseline_box = ttk.Checkbutton(
+            panel, variable=self.baseline, text='Сначала проверить исходный коммит',
+        )
+        self.baseline_box.grid(row=8, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        ttk.Label(panel, text='Файлы модели', style='Heading.TLabel').grid(
+            row=10, column=0, columnspan=2, sticky='w',
+        )
+        self.file_summary = ttk.Label(panel, style='Muted.TLabel')
+        self.file_summary.grid(row=11, column=0, columnspan=2, sticky='w', pady=(4, 10))
+        self.choose_files = ttk.Button(panel, text='Выбрать файлы…', command=self.select_files)
+        self.choose_files.grid(row=12, column=0, sticky='w')
+        ttk.Button(panel, text='Сохранить для Codex', style='Link.TButton',
+                   command=self.save_scope).grid(row=12, column=1, sticky='e')
+        self.base_ref.trace_add('write', lambda *_: self.reset_files())
+        self.refresh_checks()
+
+        action = ttk.Frame(manual, padding=(20, 14))
+        action.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(16, 0))
+        action.columnconfigure(0, weight=1)
+        self.status = ttk.Label(action, text='Готово к запуску', font=BOLD, wraplength=475)
+        self.status.grid(row=0, column=0, sticky='w')
+        self.progress = ttk.Label(action, style='Muted.TLabel', wraplength=485)
+        self.progress.grid(row=1, column=0, sticky='w')
+        self.progress.grid_remove()
+        self.cancel = ttk.Button(action, text='Отменить', state='disabled',
+                                 command=self.cancel_run)
+        self.cancel.grid(row=0, column=1, rowspan=2, padx=12)
+        self.submit = ttk.Button(action, text='▶   Запустить задачу',
+                                 style='Primary.TButton', command=self.start)
+        self.submit.grid(row=0, column=2, rowspan=2)
+        return manual
 
     def select_repository(self, repositories, name):
         self.repositories = repositories
@@ -1090,7 +1115,7 @@ class OrchestratorWindow:
         ttk.Button(actions, text='Пример unittest', command=insert_example
                    ).pack(side='left')
         save_label = 'Добавить' if original_alias is None else 'Сохранить'
-        ttk.Button(actions, text=save_label, command=save).pack(side='right')
+        ttk.Button(actions, text=save_label, style='Primary.TButton', command=save).pack(side='right')
         ttk.Button(actions, text='Отмена', command=dialog.destroy
                    ).pack(side='right', padx=8)
         dialog.bind('<Escape>', lambda _event: dialog.destroy())
@@ -1099,7 +1124,7 @@ class OrchestratorWindow:
     def save_scope(self):
         alias = self.repo.get()
         if not self.chosen_files or not alias:
-            self.status_message('Сначала выбери файлы для репозитория.')
+            self.status.configure(text='Сначала выбери файлы для репозитория.')
             return
         try:
             repositories = save_worker_files(
@@ -1107,14 +1132,14 @@ class OrchestratorWindow:
                 self.chosen_files,
             )
         except (OSError, ValueError) as error:
-            self.status_message(str(error))
+            self.status.configure(text=str(error))
             return
         self.select_repository(repositories, alias)
-        self.status_message(f'Файлы для Codex сохранены · {alias}')
+        self.status.configure(text=f'Файлы для Codex сохранены · {alias}')
 
     def status_message(self, message):
         self.saved.configure(text=message)
-        self.saved.master.master.select(self.saved.master)
+        self.pages.select(self.saved.master)
 
     def change_model(self, _event=None):
         provider, _, identifier = self.default_model.get().partition('/')
@@ -1214,11 +1239,18 @@ class OrchestratorWindow:
         self.choose_files.configure(state=state)
         self.reset_files()
         names = selected.get(check_field(selected), {}) if selected else {}
+        self.checks_frame.master.yview_moveto(0)
+        if not names:
+            hint = ('Добавьте репозиторий для запуска.' if selected is None else
+                    'У репозитория нет проверок. Добавьте их через «Редактировать».')
+            ttk.Label(self.checks_frame, text=hint, style='Muted.TLabel',
+                      wraplength=230).grid(sticky='w')
         for index, name in enumerate(names):
             value = tk.BooleanVar(value=True)
             self.checks[name] = value
-            ttk.Checkbutton(self.checks_frame, text=name, variable=value).grid(
-                row=index // 4, column=index % 4, sticky='w', padx=(0, 10),
+            ttk.Checkbutton(self.checks_frame, text=name, variable=value,
+                            style='Check.TCheckbutton').grid(
+                row=index, column=0, sticky='w', pady=2,
             )
 
     def reset_files(self):
@@ -1266,11 +1298,17 @@ class OrchestratorWindow:
     def change_mode(self, _event=None):
         manual = self.mode.current() == 0
         self.model.configure(state='readonly' if manual else 'disabled')
-        for field in (self.task_kind, self.risk, self.complexity):
-            field.configure(state='disabled' if manual else 'readonly')
-        self.route_label.configure(text='' if manual else (
-            'Только для задач с известным решением. '
-            'Авто допускает облако по правилам репозитория.'))
+        if manual:
+            self.routing.grid_remove()
+            self.baseline_box.configure(state='normal', variable=self.baseline)
+        else:
+            self.routing.grid()
+            self.baseline_box.configure(state='disabled', variable=self.required_baseline)
+        self.route_label.configure(text=(
+            'Только для задач с известным решением. ' +
+            ('Доступны только локальные модели.' if self.mode.current() == 2 else
+             'Облачные модели доступны по правилам репозитория.')
+        ))
 
     def start(self):
         task = {
@@ -1354,6 +1392,7 @@ class OrchestratorWindow:
             else:
                 marker = '○'
             parts.append(f'{marker} {labels[stage]}')
+        self.progress.grid()
         self.progress.configure(text='   '.join(parts))
 
     def background(self, coroutine, error_event, token=None):

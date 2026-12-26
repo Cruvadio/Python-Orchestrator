@@ -6,3 +6,4 @@ orchestrator.json
 __pycache__/
 *.egg-info/
 build/
+/Python Orchestrator.exe

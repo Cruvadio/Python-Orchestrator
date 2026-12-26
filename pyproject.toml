@@ -22,8 +22,11 @@ orchestrator-mcp = "orchestrator_mcp:main"
 [project.gui-scripts]
 orchestrator-gui = "orchestrator_gui:main"
 
+[tool.setuptools.package-data]
+orchestrator_ui = ["*.png"]
+
 [tool.setuptools]
-packages = ["isolation", "benchmarks"]
+packages = ["isolation", "benchmarks", "orchestrator_ui"]
 py-modules = [
     "orchestrator", "orchestrator_mcp", "orchestrator_gui",
     "orchestrator_router", "orchestrator_index", "orchestrator_quality",
